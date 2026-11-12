@@ -19,7 +19,7 @@ import {
   deriveTargetPackageName,
   friendlyPackageNameFromSource,
 } from "../src/main/conversion/naming";
-import { createConversionPlan } from "../src/main/conversion/validate";
+import { createConversionPlan, validateFootprint } from "../src/main/conversion/validate";
 import { getDemoFootprint } from "../src/shared/demo-fixtures";
 import {
   compactPackageNameFromSource,
@@ -115,6 +115,67 @@ describe("Allegro source generation", () => {
     expect(skill!.content).toContain("axlExtractMap(");
     expect(skill!.content).not.toContain("axlDBGetDesign()->pins");
     expect(bundle.expectedOutputs).toContain(`${plan.footprint.info.targetPackageName}.psm`);
+  });
+
+  it("keeps mechanical holes as BOARD GEOMETRY/OUTLINE circles instead of pins", () => {
+    const base = requiredFixture("C163691");
+    const plan = createConversionPlan({
+      ...base,
+      holes: [
+        { center: { x: -3.3, y: -0.75 }, diameter: 1.6 },
+        { center: { x: 3.3, y: -0.75 }, diameter: 1.6 },
+      ],
+    });
+    const bundle = createAllegroSourceBundle(plan, "C:\\Temp\\e2a-hole");
+    const skill = bundle.sources.find((source) => source.relativePath === "build.il");
+    expect(skill).toBeDefined();
+    // 孔位必须留在封装里（连接器靠它机械定位），方式是 OUTLINE 层零线宽圆
+    expect(skill!.content.match(/BOARD GEOMETRY\/OUTLINE/g)).toHaveLength(2);
+    // 命令格式：axlDBCreateCircle(list(x:y r) 0 layer) —— 半径 = 孔径/2，线宽 0
+    expect(skill!.content).toContain(
+      'axlDBCreateCircle(list(-3.3:-0.75 0.8) 0 "BOARD GEOMETRY/OUTLINE")',
+    );
+    // 绝不能出现 MH 引脚：netrev 会按引脚号比对，多一个就报 SPMHNI-196 extra pin
+    expect(skill!.content).not.toMatch(/"MH\d"/);
+    expect(skill!.content.match(/^  e2a_create_pin\(/gm)).toHaveLength(base.pads.length);
+    expect(skill!.content).toContain(
+      `fprintf(statusPort "pins=${base.pads.length}\\n")`,
+    );
+    // 机械孔不生成 padstack：没有引脚就不需要焊盘定义
+    expect(bundle.expectedOutputs.some((file) => /mh\d/i.test(file))).toBe(false);
+    // 孔位与孔径落到清单，便于结构核对或改放真实非金属化孔
+    expect(bundle.mechanicalHoleNotes).toContain("1|-3.3|-0.75|1.6");
+    expect(bundle.mechanicalHoleNotes).toContain("2|3.3|-0.75|1.6");
+    expect(
+      bundle.sources.some((source) => source.relativePath === "MECHANICAL-HOLES.txt"),
+    ).toBe(true);
+  });
+
+  it("warns about mechanical holes and mixed pin numbering before generation", () => {
+    const base = requiredFixture("C163691");
+    const withHole = validateFootprint({
+      ...base,
+      holes: [{ center: { x: 0, y: 0 }, diameter: 1.6 }],
+    });
+    expect(withHole.find((item) => item.id === "mechanical-hole")?.severity).toBe(
+      "warning",
+    );
+
+    // 混排示例：S1/S2 + 1..N（真实案例 CONN-SMD_XUTS-2201-042 的 S1-S7 与 1-22）
+    const mixedPads = base.pads.map((pad, index) => ({
+      ...pad,
+      number: index < 2 ? `S${index + 1}` : String(index + 1),
+    }));
+    const mixed = validateFootprint({ ...base, pads: mixedPads });
+    expect(mixed.find((item) => item.id === "pin-numbering")?.severity).toBe(
+      "warning",
+    );
+    expect(mixed.find((item) => item.id === "pin-numbering")?.detail).toContain("S1");
+
+    // 纯数字编号不应误报
+    const clean = validateFootprint(base);
+    expect(clean.find((item) => item.id === "pin-numbering")?.severity).toBe("pass");
+    expect(clean.find((item) => item.id === "mechanical-hole")?.severity).toBe("pass");
   });
 
   it("creates and verifies all 57 pads in the C2040-sized case", () => {

@@ -450,9 +450,11 @@ export class AllegroRunner {
       join(jobDirectory, "allegro.jrl"),
       join(jobDirectory, "verification.jrl"),
     );
+    // 期望引脚数只算**有编号焊盘**：机械孔不进封装（见 allegro-skill.mechanicalHoleMarks），
+    // 若这里仍把 holes 计入，回读校验会恒差 N 个而误报。
     await verifyPinReport(
       join(jobDirectory, "verification.txt"),
-      plan.footprint.pads.length + plan.footprint.holes.length,
+      plan.footprint.pads.length,
     );
     progress("copying", 90, "检查通过，正在写入封装库目录");
     const files = await copyVerifiedOutputs(
@@ -475,6 +477,22 @@ export class AllegroRunner {
         null,
       );
     }
+    if (bundle.mechanicalHoleNotes !== null) {
+      // 孔被移出封装后位置信息不能丢：清单与封装同目录，使用者才知道该在板上补在哪里。
+      // 不并入 files —— 它不是 Allegro 产物，混进去会让 files.length 校验和库文件清单失真。
+      await writeFile(
+        join(
+          symbolDirectoryFor(layout, settings.libraryDirectory, bundle.symbolName),
+          "MECHANICAL-HOLES.txt",
+        ),
+        bundle.mechanicalHoleNotes,
+        "utf8",
+      );
+      await writeLog("info", "mechanical_holes_excluded", {
+        lcscId: plan.footprint.info.lcscId,
+        count: plan.footprint.holes.length,
+      });
+    }
     progress("completed", 100, "封装已生成并通过检查");
     return ConversionResultSchema.parse({
       lcscId: plan.footprint.info.lcscId,
@@ -485,7 +503,10 @@ export class AllegroRunner {
       checks: plan.checks,
       startedAt,
       completedAt: new Date().toISOString(),
-      message: "封装已生成并通过 Allegro 回读检查。",
+      message:
+        bundle.mechanicalHoleNotes === null
+          ? "封装已生成并通过 Allegro 回读检查。"
+          : `封装已生成并通过检查；${plan.footprint.holes.length} 个机械孔已在 BOARD GEOMETRY/OUTLINE 保留孔位，未生成引脚。`,
     });
   }
 }

@@ -33,6 +33,11 @@ export type AllegroSourceBundle = {
   readonly shapeScript: string | null;
   /** shape 脚本应该产出的 `.ssm`（相对作业目录），空数组表示不需要 shape 步骤 */
   readonly shapeOutputs: readonly string[];
+  /**
+   * 机械孔说明（无机械孔时为 null）。内容随封装一起落到库目录，
+   * 告诉使用者这些孔没有进封装、该在板上放哪里 —— 见 mechanicalHoleMarks 注释。
+   */
+  readonly mechanicalHoleNotes: string | null;
 };
 
 const number = (value: number): string => {
@@ -291,22 +296,35 @@ const pinCommand = (pad: NormalizedPad): string => {
   return `  e2a_create_pin(${skillString(derivePadstackName(pad))} ${point(pad.center)} ${skillString(pad.number)} ${number(rotation)})`;
 };
 
-const nonPlatedHoleCommand = (center: Point, diameter: number, index: number): string => {
-  const pad: NormalizedPad = {
-    number: `MH${index}`,
-    center,
-    width: diameter + 0.5,
-    height: diameter + 0.5,
-    rotation: 0,
-    shape: "circle",
-    polygon: [],
-    plated: false,
-    holeWidth: diameter,
-    holeHeight: diameter,
-    sourceLayerId: 11,
-  };
-  return pinCommand(pad);
-};
+/**
+ * 机械孔（无编号、非电气）用 **BOARD GEOMETRY/OUTLINE 的零线宽圆**表示，绝不建成引脚。
+ *
+ * 为什么不能建成引脚：Allegro 的 `.psm` 里每一个 pad 都是一个 pin，netrev 会拿封装的
+ * pin 号集合与网表逐一比对，多一个就报
+ *   ERROR(SPMHNI-196): Symbol 'X' has extra pin 'MH1' for device 'X'
+ * 并中断 Import Logic。2026-11-12 RK3568 工程实测：CN1 因此多出 MH1/MH2 两个假引脚，
+ * 而它的原理图符号是手工绘制的，不可能有这两个脚 —— 整个 ECO 流程直接卡死。
+ *
+ * 为什么不能直接删掉孔：Φ1.6 定位孔是连接器自身的机械固定孔，去掉之后连接器在板上
+ * 无法定位（用户 2026-11-12 指出）。所以孔位必须留在封装里。
+ *
+ * 表示方式（用户 2026-11-12 指定，本机实测确认）：
+ *  - 在 `BOARD GEOMETRY/OUTLINE` 画零线宽圆，半径 = 孔径 / 2；
+ *    `PACKAGE GEOMETRY/OUTLINE` 在 Package Symbol 里不存在（axlDBCreateCircle 返回 nil），
+ *    只有 BOARD GEOMETRY 这一路可用。
+ *  - 孔位因此可见、可被结构定位与加工识别，但不产生 pad、不产生 pin、不进入电气比对。
+ * 实测对照（netrev 17.4S032，同一套 pst + brd，psmpath 指向被测 psm）：
+ *  - 24 脚 + 两个 OUTLINE 圆：CN1 零错误，无 SPMHNI-337 加载告警；
+ *  - 24 脚 + 两个 number="" 的非金属化孔 pin：psm 可编译、netrev 也不报错，
+ *    但依赖"空引脚号"这一未文档化行为，且孔不是真钻孔，故不采用。
+ */
+const mechanicalHoleMarks = (holes: NormalizedFootprint["holes"]): string =>
+  holes
+    .map(
+      (hole) =>
+        `  axlDBCreateCircle(list(${point(hole.center)} ${number(hole.diameter / 2)}) 0 "BOARD GEOMETRY/OUTLINE")`,
+    )
+    .join("\n");
 
 const uniquePadstacks = (pads: readonly NormalizedPad[]): readonly NormalizedPad[] => [
   ...new Map(pads.map((pad) => [derivePadstackName(pad), pad])).values(),
@@ -435,21 +453,9 @@ const buildSkillSource = (
   buildStatusPath: string,
 ): string => {
   const footprint = plan.footprint;
-  const mechanicalPads = footprint.holes.map((hole, index) => ({
-    number: `MH${index + 1}`,
-    center: hole.center,
-    width: hole.diameter + 0.5,
-    height: hole.diameter + 0.5,
-    rotation: 0,
-    shape: "circle" as const,
-    polygon: [],
-    plated: false,
-    holeWidth: hole.diameter,
-    holeHeight: hole.diameter,
-    sourceLayerId: 11,
-  }));
-  const allPads = [...footprint.pads, ...mechanicalPads];
-  const definitions = uniquePadstacks(allPads)
+  // 只有**有编号的焊盘**才进入封装引脚。机械孔见 mechanicalHoleMarks 的说明：
+  // 一旦把它建成 pad，就等于要求原理图存在同名引脚，netrev 必然报 extra pin。
+  const definitions = uniquePadstacks(footprint.pads)
     .map((pad) =>
       padDefinition(
         pad,
@@ -458,14 +464,14 @@ const buildSkillSource = (
       ),
     )
     .join("\n");
-  const pins = [
-    ...footprint.pads.map(pinCommand),
-    ...footprint.holes.map((hole, index) =>
-      nonPlatedHoleCommand(hole.center, hole.diameter, index + 1),
-    ),
-  ].join("\n");
+  const pins = footprint.pads.map(pinCommand).join("\n");
   const lines = footprint.lines.map(lineCommand).join("\n");
-  const circles = footprint.circles.map(circleCommand).join("\n");
+  const circles = [
+    footprint.circles.map(circleCommand).join("\n"),
+    mechanicalHoleMarks(footprint.holes),
+  ]
+    .filter((block) => block.length > 0)
+    .join("\n");
   const assemblyOutline = assemblyOutlineCommands(footprint);
   const labels = footprintLabels(footprint);
   const extents = designExtentsCommand(footprint.bounds, labels);
@@ -517,7 +523,9 @@ ${labelCommands(labels)}
       error("Unable to open build status report\\n")
     )
     fprintf(statusPort "status=ok\\n")
-    fprintf(statusPort "pins=${allPads.length}\\n")
+    fprintf(statusPort "pins=${footprint.pads.length}\\n")
+    ; 机械孔只记录数量，不进引脚 —— 见 mechanicalHoleMarks 注释
+    fprintf(statusPort "mechanical_holes=${footprint.holes.length}\\n")
     close(statusPort)
     t
   )
@@ -654,6 +662,38 @@ const collectShapeSymbols = (plan: ConversionPlan): readonly ShapeSymbol[] => {
   return [...byName.values()];
 };
 
+/**
+ * 机械孔清单（落库文件 MECHANICAL-HOLES.txt）。
+ *
+ * 孔已经用 BOARD GEOMETRY/OUTLINE 的圆画在封装里，这里再把尺寸与坐标写成文本，
+ * 一是方便结构/加工核对，二是万一需要改成真实的非金属化钻孔（板级机械孔），
+ * 直接照着这份清单放即可。见 mechanicalHoleMarks 注释。
+ */
+export const mechanicalHoleNotes = (plan: ConversionPlan): string | null => {
+  const holes = plan.footprint.holes;
+  if (holes.length === 0) {
+    return null;
+  }
+  return [
+    "; Easy2ALG — 机械孔清单",
+    `; 封装: ${plan.footprint.info.targetPackageName}`,
+    ";",
+    `; 本封装含 ${holes.length} 个无编号机械孔（非电气）。`,
+    "; 表示方式：已在 BOARD GEOMETRY/OUTLINE 画零线宽圆（半径 = 孔径/2），位置与孔径见下表；",
+    ";           **没有生成引脚**，也不参与 netrev 的引脚比对。",
+    "; 原因：Allegro 里 .psm 的每个 pad 都是一个 pin，把孔建成 pad 会强制原理图出现同名",
+    ";       引脚，否则 netrev 报 ERROR(SPMHNI-196) extra pin 并中断 Import Logic。",
+    "; 若需要真实的非金属化钻孔，请按下列坐标在板上放置机械孔（孔径即 drill）。",
+    ";",
+    "; index|X(mm)|Y(mm)|hole(mm)",
+    ...holes.map(
+      (hole, index) =>
+        `${index + 1}|${number(hole.center.x)}|${number(hole.center.y)}|${number(hole.diameter)}`,
+    ),
+    "",
+  ].join("\n");
+};
+
 export const createAllegroSourceBundle = (
   plan: ConversionPlan,
   jobDirectory: string,
@@ -663,27 +703,16 @@ export const createAllegroSourceBundle = (
   const verificationPath = join(jobDirectory, "verification.txt");
   const buildStatusPath = join(jobDirectory, "build-status.txt");
   // axlPadstackToDisk 按 padstack 名写盘（P8 实测）：.pad 落在作业目录根且文件名强制小写。
-  const padstackFiles = uniquePadstacks([
-    ...plan.footprint.pads,
-    ...plan.footprint.holes.map((hole, index) => ({
-      number: `MH${index + 1}`,
-      center: hole.center,
-      width: hole.diameter + 0.5,
-      height: hole.diameter + 0.5,
-      rotation: 0,
-      shape: "circle" as const,
-      polygon: [],
-      plated: false,
-      holeWidth: hole.diameter,
-      holeHeight: hole.diameter,
-      sourceLayerId: 11,
-    })),
-  ]).map((pad) => `${derivePadstackName(pad).toLowerCase()}.pad`);
+  // 机械孔不生成 padstack —— 没有引脚就不需要焊盘定义，见 mechanicalHoleMarks 注释。
+  const padstackFiles = uniquePadstacks(plan.footprint.pads).map(
+    (pad) => `${derivePadstackName(pad).toLowerCase()}.pad`,
+  );
   // 异形焊盘：先落地 shape symbol（.ssm），build 里再按名字引用。
   // .ssm 必须和 .pad 放在同一个库目录 —— Allegro 通过 PADPATH 找它，
   // Cadence 自带库（smd162by68.pad + sha_sot89.ssm）也是这么放的。
   const shapeSymbols = collectShapeSymbols(plan);
   const shapeFiles = shapeSymbols.map((symbol) => `${symbol.name}.ssm`);
+  const mechanicalHoles = mechanicalHoleNotes(plan);
   return {
     symbolName,
     sources: [
@@ -712,6 +741,9 @@ export const createAllegroSourceBundle = (
               content: shapeScriptSource(jobDirectory, shapeSymbols),
             },
           ]),
+      ...(mechanicalHoles === null
+        ? []
+        : [{ relativePath: "MECHANICAL-HOLES.txt", content: mechanicalHoles }]),
       {
         relativePath: "conversion-plan.json",
         content: `${JSON.stringify(plan, null, 2)}\n`,
@@ -725,5 +757,6 @@ export const createAllegroSourceBundle = (
     ],
     shapeScript: shapeSymbols.length === 0 ? null : "shape.scr",
     shapeOutputs: shapeFiles,
+    mechanicalHoleNotes: mechanicalHoles,
   };
 };
