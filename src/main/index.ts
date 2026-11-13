@@ -22,6 +22,7 @@ import { outputLayoutOf } from "./conversion/output-layout";
 import { createUpdaterController, type UpdaterController } from "./updater";
 import { configureLogging, writeLog } from "./logging";
 import { lastWindowCloseAction } from "./lifecycle";
+import { launchCliIfRequested } from "./cli-launcher";
 import { IpcChannels } from "../shared/ipc";
 import { KNOWN_ALLEGRO_VERSIONS } from "../shared/allegro-version";
 import { AllegroExecutionError } from "../shared/errors";
@@ -40,6 +41,14 @@ import {
 } from "../shared/schemas";
 
 const HistorySchema = z.array(HistoryEntrySchema);
+
+/**
+ * 命令行模式：`Easy2ALG.exe --symcli ...` 直接跑符号 CLI，不建窗口。
+ *
+ * 必须放在任何 `app.whenReady` / `app.getPath` 之前 —— 命中时这个调用不返回，
+ * 后续 GUI 初始化整段都不会执行。
+ */
+launchCliIfRequested();
 
 /** 自动更新控制器；窗口创建后由启动流程触发一次静默检查。 */
 let updater: UpdaterController | null = null;
