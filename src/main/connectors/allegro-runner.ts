@@ -290,6 +290,7 @@ const copyVerifiedOutputs = async (
 export const verifyPinReport = async (
   verificationPath: string,
   expectedPinCount: number,
+  expectedMechanicalPinCount = 0,
 ): Promise<void> => {
   const content = await readFile(verificationPath, "utf8");
   const match = content.match(/^pins=(\d+)\r?$/m);
@@ -316,6 +317,26 @@ export const verifyPinReport = async (
         exitCode: 0,
         stdout: content,
         stderr: `Expected ${expectedPinCount} pins, reported ${actualPinCount}`,
+      },
+      null,
+    );
+  }
+  // 机械孔是 mechanical pin（number 为空），必须逐个对上：漏建就等于连接器没有定位孔。
+  const mechanicalMatch = content.match(/^mechanical_pins=(\d+)\r?$/m);
+  const actualMechanicalPinCount =
+    mechanicalMatch === null ? 0 : Number(mechanicalMatch[1]);
+  if (actualMechanicalPinCount !== expectedMechanicalPinCount) {
+    throw new AllegroExecutionError(
+      `Allegro verification expected ${expectedMechanicalPinCount} mechanical pins but reported ${actualMechanicalPinCount}`,
+      {
+        executablePath: "",
+        workingDirectory: dirname(verificationPath),
+        exitCode: 0,
+        stdout: content,
+        stderr:
+          expectedMechanicalPinCount === 0
+            ? `Unexpected mechanical pins: reported ${actualMechanicalPinCount}`
+            : `Expected ${expectedMechanicalPinCount} mechanical pins, reported ${actualMechanicalPinCount}`,
       },
       null,
     );
@@ -450,11 +471,11 @@ export class AllegroRunner {
       join(jobDirectory, "allegro.jrl"),
       join(jobDirectory, "verification.jrl"),
     );
-    // 期望引脚数只算**有编号焊盘**：机械孔不进封装（见 allegro-skill.mechanicalHoleMarks），
-    // 若这里仍把 holes 计入，回读校验会恒差 N 个而误报。
+    // 引脚数只算电气脚（pads）；机械孔是 mechanical pin，单独核对。
     await verifyPinReport(
       join(jobDirectory, "verification.txt"),
       plan.footprint.pads.length,
+      plan.footprint.holes.length,
     );
     progress("copying", 90, "检查通过，正在写入封装库目录");
     const files = await copyVerifiedOutputs(
@@ -478,7 +499,7 @@ export class AllegroRunner {
       );
     }
     if (bundle.mechanicalHoleNotes !== null) {
-      // 孔被移出封装后位置信息不能丢：清单与封装同目录，使用者才知道该在板上补在哪里。
+      // 孔已作为非镀铜钻孔 mechanical pin 建进封装；清单仍与封装同目录，供结构/工艺核对。
       // 不并入 files —— 它不是 Allegro 产物，混进去会让 files.length 校验和库文件清单失真。
       await writeFile(
         join(
@@ -488,7 +509,7 @@ export class AllegroRunner {
         bundle.mechanicalHoleNotes,
         "utf8",
       );
-      await writeLog("info", "mechanical_holes_excluded", {
+      await writeLog("info", "mechanical_holes_as_pins", {
         lcscId: plan.footprint.info.lcscId,
         count: plan.footprint.holes.length,
       });
@@ -506,7 +527,7 @@ export class AllegroRunner {
       message:
         bundle.mechanicalHoleNotes === null
           ? "封装已生成并通过 Allegro 回读检查。"
-          : `封装已生成并通过检查；${plan.footprint.holes.length} 个机械孔已在 BOARD GEOMETRY/OUTLINE 保留孔位，未生成引脚。`,
+          : `封装已生成并通过检查；${plan.footprint.holes.length} 个机械孔已按非镀铜钻孔（mechanical pin）写入封装，不参与引脚比对。`,
     });
   }
 }

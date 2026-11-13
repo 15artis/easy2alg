@@ -117,7 +117,7 @@ describe("Allegro source generation", () => {
     expect(bundle.expectedOutputs).toContain(`${plan.footprint.info.targetPackageName}.psm`);
   });
 
-  it("keeps mechanical holes as BOARD GEOMETRY/OUTLINE circles instead of pins", () => {
+  it("keeps mechanical holes as non-plated drill mechanical pins", () => {
     const base = requiredFixture("C163691");
     const plan = createConversionPlan({
       ...base,
@@ -129,21 +129,36 @@ describe("Allegro source generation", () => {
     const bundle = createAllegroSourceBundle(plan, "C:\\Temp\\e2a-hole");
     const skill = bundle.sources.find((source) => source.relativePath === "build.il");
     expect(skill).toBeDefined();
-    // 孔位必须留在封装里（连接器靠它机械定位），方式是 OUTLINE 层零线宽圆
-    expect(skill!.content.match(/BOARD GEOMETRY\/OUTLINE/g)).toHaveLength(2);
-    // 命令格式：axlDBCreateCircle(list(x:y r) 0 layer) —— 半径 = 孔径/2，线宽 0
+    // 孔位必须留在封装里（连接器靠它机械定位），方式是 mechanical pin + 非镀铜钻孔
+    expect(skill!.content).not.toContain("BOARD GEOMETRY/OUTLINE");
+    expect(skill!.content.match(/e2a_create_mech_pin\("/g)).toHaveLength(2);
     expect(skill!.content).toContain(
-      'axlDBCreateCircle(list(-3.3:-0.75 0.8) 0 "BOARD GEOMETRY/OUTLINE")',
+      'e2a_create_mech_pin("E2A_MH1P60" -3.3:-0.75 0.0)',
     );
-    // 绝不能出现 MH 引脚：netrev 会按引脚号比对，多一个就报 SPMHNI-196 extra pin
+    // 机械脚必须是 pinText = nil；给了 pinText 就成了电气脚，netrev 报 SPMHNI-196
+    expect(skill!.content).toContain(
+      "pinObject = axlDBCreatePin(padName location nil rotation)",
+    );
     expect(skill!.content).not.toMatch(/"MH\d"/);
     expect(skill!.content.match(/^  e2a_create_pin\(/gm)).toHaveLength(base.pads.length);
+    // 钻孔 padstack：非镀铜、盘径 = 孔径（无铜环），并与电气脚同仓定义
+    expect(skill!.content).toContain('"E2A_MH1P60"');
+    expect(skill!.content).toContain("?plating 'NON_PLATED");
+    expect(skill!.content).toContain("?drillDiameter 1.6");
+    expect(skill!.content).toContain(
+      'make_axlPadStackPad(?layer "DEFAULT INTERNAL" ?type \'REGULAR ?figure \'CIRCLE ?figureSize 1.6:1.6)',
+    );
+    // 同名孔径共用一个 padstack：两个孔只应产生一份定义
+    expect(skill!.content.match(/axlPadstackToDisk\("E2A_MH1P60"\)/g)).toHaveLength(1);
     expect(skill!.content).toContain(
       `fprintf(statusPort "pins=${base.pads.length}\\n")`,
     );
-    // 机械孔不生成 padstack：没有引脚就不需要焊盘定义
-    expect(bundle.expectedOutputs.some((file) => /mh\d/i.test(file))).toBe(false);
-    // 孔位与孔径落到清单，便于结构核对或改放真实非金属化孔
+    expect(skill!.content).toContain('fprintf(statusPort "mechanical_pins=2\\n")');
+    // 机械脚的回读要和电气脚分开统计，否则 pins 恒比 pads 多 N 个
+    expect(skill!.content).toContain('fprintf(port "mechanical_pins=%d\\n" mechPins)');
+    // .pad 必须进库目录，否则 psm 加载时找不到 padstack
+    expect(bundle.expectedOutputs).toContain("e2a_mh1p60.pad");
+    // 孔位与孔径落到清单，便于结构核对
     expect(bundle.mechanicalHoleNotes).toContain("1|-3.3|-0.75|1.6");
     expect(bundle.mechanicalHoleNotes).toContain("2|3.3|-0.75|1.6");
     expect(

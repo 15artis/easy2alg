@@ -86,7 +86,7 @@ export const validateFootprint = (footprint: NormalizedFootprint): readonly Conv
         : `${footprint.pads.length} 个引脚，另有 ${footprint.holes.length} 个机械孔`,
       footprint.holes.length === 0
         ? "源数据中的引脚和机械焊盘均已识别"
-        : "机械孔不作为引脚（Allegro 的 pad 即 pin，多一个就会让 netrev 报 extra pin），只在 BOARD GEOMETRY/OUTLINE 画圆保留孔位",
+        : "机械孔按非镀铜钻孔（mechanical pin）写入，不给引脚号，因此不参与 netrev 的引脚比对",
       footprint.pads.length > 0 ? "pass" : "error",
     ),
     check(
@@ -148,7 +148,7 @@ export const validateFootprint = (footprint: NormalizedFootprint): readonly Conv
       footprint.holes.length === 0 ? "无机械孔" : `${footprint.holes.length} 个机械孔保留孔位`,
       footprint.holes.length === 0
         ? "源数据中没有无编号机械孔"
-        : `孔径 ${holeDiameters} mm；已在 BOARD GEOMETRY/OUTLINE 画圆保留孔位（可机械定位），未生成引脚。坐标见库目录 MECHANICAL-HOLES.txt`,
+        : `孔径 ${holeDiameters} mm；已按非镀铜钻孔（mechanical pin，无引脚号）写入封装，进钻孔表与 DRC，但不参与引脚比对。坐标见库目录 MECHANICAL-HOLES.txt`,
       footprint.holes.length === 0 ? "pass" : "warning",
     ),
   ];
