@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { act, useState, type ReactElement } from "react";
 import {
+  CALIPER_LINE_COLOR,
+  CALIPER_LINE_SELECTED_COLOR,
+  CALIPER_PALETTE,
   DimensionPanel,
   FootprintAnnotations,
   PcbDimensionToolbar,
@@ -113,7 +116,7 @@ describe("自动尺寸标注渲染", () => {
   it("默认渲染全部尺寸（总宽/总高/间距/排距/焊盘）", () => {
     const { container } = render(<Harness caliperActive={false} />);
     expect(textOf(container, "dim-text-width")).toBe("总宽 6.95 mm");
-    expect(textOf(container, "dim-text-height")).toBe("总高 4.43 mm");
+    expect(textOf(container, "dim-text-height")).toBe("总高 4.90 mm");
     expect(textOf(container, "dim-text-pitch")).toBe("间距 1.27 mm");
     expect(textOf(container, "dim-text-rowGap")).toBe("排距 5.40 mm");
     expect(textOf(container, "dim-text-padSize")).toBe("焊盘 1.55×0.62 mm");
@@ -413,6 +416,53 @@ describe("卡尺：读数标签拖动", () => {
     expect(reset[0].labelOffset).toBeUndefined();
     const pillReset = container.querySelector(`[data-testid="caliper-${id}-pill"]`)!;
     expect(Number(pillReset.getAttribute("x"))).toBeCloseTo(beforeX, 5);
+  });
+});
+
+describe("卡尺：多条测量配色（线同色，端点与标签各自配色）", () => {
+  it("每根测量线的端点圆点与读数标签用不同颜色，标签文字跟随对应颜色", () => {
+    const onChange = vi.fn();
+    const { container } = render(<Harness caliperActive onChange={onChange} />);
+    const capture = container.querySelector('[data-testid="caliper-capture"]')!;
+
+    // 草稿（第 1 条）：标签用调色板第 0 色（草稿没有端点手柄）
+    firePointer(capture, "pointerdown", 20, 8);
+    firePointer(capture, "pointermove", 22.5, 8);
+    expect(
+      container.querySelector('[data-testid="caliper-draft-distance"]')?.getAttribute("fill"),
+    ).toBe(CALIPER_PALETTE[0].base);
+    firePointer(capture, "pointerup", 22.5, 8);
+
+    // 第 2 条草稿：标签用调色板第 1 色
+    firePointer(capture, "pointerdown", 30, 10);
+    firePointer(capture, "pointermove", 33, 14);
+    expect(
+      container.querySelector('[data-testid="caliper-draft-distance"]')?.getAttribute("fill"),
+    ).toBe(CALIPER_PALETTE[1].base);
+    firePointer(capture, "pointerup", 33, 14);
+
+    const both = onChange.mock.calls.at(-1)![0] as readonly CaliperMeasurement[];
+    expect(both).toHaveLength(2);
+    const firstLine = container.querySelector(`[data-testid="caliper-${both[0].id}-line"]`)!;
+    const secondLine = container.querySelector(`[data-testid="caliper-${both[1].id}-line"]`)!;
+    // 线本身统一用固定色（选中态只是加深），不随测量序号换色
+    expect(firstLine.getAttribute("stroke")).toBe(CALIPER_LINE_COLOR);
+    expect(secondLine.getAttribute("stroke")).toBe(CALIPER_LINE_SELECTED_COLOR);
+
+    // 第 1 条未选中（base），第 2 条刚落下处于选中态（同色系深色）
+    const firstText = container.querySelector(`[data-testid="caliper-${both[0].id}-distance"]`)!;
+    const secondText = container.querySelector(`[data-testid="caliper-${both[1].id}-distance"]`)!;
+    expect(firstText.getAttribute("fill")).toBe(CALIPER_PALETTE[0].base);
+    expect(secondText.getAttribute("fill")).toBe(CALIPER_PALETTE[1].selected);
+    expect(firstText.getAttribute("fill")).not.toBe(secondText.getAttribute("fill"));
+
+    // 端点圆点（手柄描边与中心点）与标签文字同色
+    const firstHandle = container.querySelector(`[data-testid="caliper-${both[0].id}-handle-a"]`)!;
+    const secondHandle = container.querySelector(`[data-testid="caliper-${both[1].id}-handle-a"]`)!;
+    expect(firstHandle.getAttribute("stroke")).toBe(CALIPER_PALETTE[0].base);
+    expect(secondHandle.getAttribute("stroke")).toBe(CALIPER_PALETTE[1].selected);
+    const firstPill = container.querySelector(`[data-testid="caliper-${both[0].id}-pill"]`)!;
+    expect(firstPill.getAttribute("stroke")).toBe(CALIPER_PALETTE[0].base);
   });
 });
 

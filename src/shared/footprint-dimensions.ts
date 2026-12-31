@@ -9,7 +9,8 @@ import { footprintViewBounds } from "./preview-layers";
  * "尺寸显示"面板共用同一份结果，测试也能直接对数值下断言。
  *
  * 自动推导的尺寸：
- *  - 总宽 / 总高：焊盘外沿（含旋转后的真实占位）的包围盒；
+ *  - 总宽 / 总高：最大外形 = 焊盘外沿（含旋转后的真实占位）∪ 顶层丝印外框的包围盒
+ *    （BGA 等以丝印框定义外形的封装，总尺寸必须按丝印算）；
  *  - 间距：同一列/同一排焊盘的最小重复中心距 —— 两个方向都有候选时取较小者
  *    （双排封装里较小的是引脚间距，较大的是排距）；
  *  - 排距：另一个方向上重复出现的中心距（如双排封装的左右两排中心距）；
@@ -24,6 +25,67 @@ import { footprintViewBounds } from "./preview-layers";
  * 标签可被用户拖动（`DimensionLabelOffset`），默认位置不动；拖动只影响渲染，
  * 不影响取景（`footprintDimensionViewBounds`）。
  */
+
+/**
+ * 顶层丝印外框的包围盒：丝印线段端点 ∪ 环状丝印圆（圆形封装的外轮廓）。
+ * 实心丝印圆（1 脚角标/装饰点）不算 —— 它们常故意画在轮廓外，算进去会把总宽拉偏。
+ */
+export const footprintSilkscreenBounds = (footprint: NormalizedFootprint): Bounds | null => {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  const include = (x: number, y: number): void => {
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+  };
+  for (const line of footprint.lines) {
+    if (line.layer !== "silkscreen") {
+      continue;
+    }
+    include(line.start.x, line.start.y);
+    include(line.end.x, line.end.y);
+  }
+  for (const circle of footprint.circles) {
+    if (circle.layer !== "silkscreen") {
+      continue;
+    }
+    // 描边圆环（width < 2r）；实心圆盘 width ≈ 2r 是角标，跳过
+    if (circle.width >= circle.radius * 2 - 0.01) {
+      continue;
+    }
+    const outer = circle.radius + circle.width / 2;
+    include(circle.center.x - outer, circle.center.y - outer);
+    include(circle.center.x + outer, circle.center.y + outer);
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+};
+
+/**
+ * 封装最大外形：焊盘包围盒 ∪ 顶层丝印外框（用户 2026-12-31：BGA 等封装
+ * 的最大尺寸由丝印框定义，只按焊盘算会漏掉丝印那一圈）。
+ *
+ * 丝印只取线段，不取丝印圆 —— 1 脚角标/装饰圆常故意露在轮廓外，
+ * 算进去会把总宽总高拉成角标外沿。丝印全部在焊盘内侧时仍是焊盘外沿。
+ */
+export const footprintOutlineBounds = (footprint: NormalizedFootprint): Bounds | null => {
+  const pads = footprintPadBounds(footprint);
+  const silk = footprintSilkscreenBounds(footprint);
+  if (pads === null) {
+    return silk;
+  }
+  if (silk === null) {
+    return pads;
+  }
+  return {
+    minX: Math.min(pads.minX, silk.minX),
+    minY: Math.min(pads.minY, silk.minY),
+    maxX: Math.max(pads.maxX, silk.maxX),
+    maxY: Math.max(pads.maxY, silk.maxY),
+  };
+};
 
 export type FootprintDimensionId =
   | "width"
@@ -101,7 +163,7 @@ export const formatDimensionValue = (value: number): string => `${value.toFixed(
 
 /** 标注字号（世界 mm）。按封装跨度取比例，自动适应窗口后任何封装观感一致 */
 export const dimensionFontSize = (footprint: NormalizedFootprint): number => {
-  const box = footprintPadBounds(footprint);
+  const box = footprintOutlineBounds(footprint);
   if (box === null) {
     return 0.3;
   }
@@ -683,7 +745,8 @@ const holeCallout = (footprint: NormalizedFootprint): RawCallout | null => {
 export const footprintDimensions = (
   footprint: NormalizedFootprint,
 ): readonly FootprintDimension[] => {
-  const box = footprintPadBounds(footprint);
+  // 总宽/总高取最大外形（焊盘 ∪ 顶层丝印）；其余间距/标注的排布也按它让位
+  const box = footprintOutlineBounds(footprint);
   if (footprint.pads.length === 0 || box === null) {
     return [];
   }

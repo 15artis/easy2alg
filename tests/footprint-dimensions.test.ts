@@ -6,6 +6,7 @@ import {
   dimensionsBounds,
   footprintDimensionViewBounds,
   footprintDimensions,
+  footprintOutlineBounds,
   footprintPadBounds,
   nearestPointOnBounds,
   shiftedDimensionTextAt,
@@ -90,7 +91,7 @@ describe("PCB 自动尺寸：双排 SOIC-8（C7593）", () => {
     expect(dims.map((dim) => dim.id)).toEqual(["width", "height", "pitch", "rowGap", "padSize"]);
   });
 
-  it("总宽/总高取焊盘外沿：6.95 × 4.43 mm", () => {
+  it("总宽取焊盘外沿、总高取更高的丝印外框：6.95 × 4.90 mm", () => {
     const width = linear(dims, "width");
     expect(width.value).toBeCloseTo(6.95, 6);
     expect(width.valueText).toBe("6.95 mm");
@@ -102,11 +103,11 @@ describe("PCB 自动尺寸：双排 SOIC-8（C7593）", () => {
     expect(width.lineAt).toBeLessThan(footprintPadBounds(fp)!.minY);
 
     const height = linear(dims, "height");
-    expect(height.value).toBeCloseTo(4.43, 6);
+    expect(height.value).toBeCloseTo(4.9, 6);
     expect(height.orientation).toBe("vertical");
     expect(height.side).toBe("right");
-    expect(height.from.y).toBeCloseTo(-2.215, 6);
-    expect(height.to.y).toBeCloseTo(2.215, 6);
+    expect(height.from.y).toBeCloseTo(-2.45, 6);
+    expect(height.to.y).toBeCloseTo(2.45, 6);
     expect(height.lineAt).toBeGreaterThan(footprintPadBounds(fp)!.maxX);
     expect(height.textRotation).toBe(-90);
   });
@@ -398,6 +399,58 @@ describe("尺寸标签拖动几何（用户 2026-12-31）", () => {
     expect(snapDimensionLabelOffset({ dx: 0.02, dy: -0.02 })).toEqual({ dx: 0, dy: 0 });
     expect(snapDimensionLabelOffset({ dx: 0.13, dy: -0.24 })).toEqual({ dx: 0.15, dy: -0.25 });
     expect(snapDimensionLabelOffset({ dx: 1.5, dy: 2 })).toEqual({ dx: 1.5, dy: 2 });
+  });
+});
+
+describe("PCB 自动尺寸：总宽/总高取最大外形（焊盘 ∪ 顶层丝印）", () => {
+  const silkscreenRect = (
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number,
+  ): NormalizedFootprint["lines"] => {
+    const corners = [
+      { x: minX, y: minY },
+      { x: maxX, y: minY },
+      { x: maxX, y: maxY },
+      { x: minX, y: maxY },
+    ];
+    return corners.map((start, index) => ({
+      start,
+      end: corners[(index + 1) % corners.length],
+      width: 0.15,
+      layer: "silkscreen" as const,
+    }));
+  };
+
+  it("BGA 类封装：丝印外框大于焊盘阵列时，总宽/总高按丝印外框标注", () => {
+    const fp = footprintOf([pad("1", -0.5, 0, 0.6, 0.6), pad("2", 0.5, 0, 0.6, 0.6)], {
+      lines: silkscreenRect(-2, -1.5, 2, 1.5),
+      // 实心丝印圆（1 脚角标，width ≈ 2r）故意露在外框外，不能把总宽拉成它的外沿
+      circles: [{ center: { x: 5, y: 0 }, radius: 0.2, width: 0.4, layer: "silkscreen" }],
+    });
+    const dims = footprintDimensions(fp);
+    const width = linear(dims, "width");
+    expect(width.value).toBeCloseTo(4, 6);
+    expect(width.from.x).toBeCloseTo(-2, 6);
+    expect(width.to.x).toBeCloseTo(2, 6);
+    expect(width.lineAt).toBeLessThan(-1.5);
+    const height = linear(dims, "height");
+    expect(height.value).toBeCloseTo(3, 6);
+    expect(height.from.y).toBeCloseTo(-1.5, 6);
+    expect(height.to.y).toBeCloseTo(1.5, 6);
+    expect(height.lineAt).toBeGreaterThan(2);
+    // 标注文字排在丝印外框之外
+    expect(callout(dims, "padSize").textAt.x).toBeGreaterThan(2);
+    expect(footprintOutlineBounds(fp)).toEqual({ minX: -2, minY: -1.5, maxX: 2, maxY: 1.5 });
+  });
+
+  it("丝印在焊盘内侧时仍按焊盘外沿标注（不被丝印缩小）", () => {
+    const fp = footprintOf([pad("1", -1, 0, 1, 1), pad("2", 1, 0, 1, 1)], {
+      lines: silkscreenRect(-0.5, -0.5, 0.5, 0.5),
+    });
+    expect(linear(footprintDimensions(fp), "width").value).toBeCloseTo(3, 6);
+    expect(footprintOutlineBounds(fp)).toEqual({ minX: -1.5, minY: -0.5, maxX: 1.5, maxY: 0.5 });
   });
 });
 

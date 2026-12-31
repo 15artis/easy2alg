@@ -52,8 +52,29 @@ import {
 
 const DIM_COLOR = "#2563c9";
 const DIM_HALO = "#f8fafc";
-const CALIPER_COLOR = "#d6336c";
-const CALIPER_SELECTED_COLOR = "#9c2250";
+/** 所有卡尺测量线本身统一用一种颜色（选中时略深）—— 区分靠端点圆点与读数标签配色 */
+export const CALIPER_LINE_COLOR = "#d6336c";
+export const CALIPER_LINE_SELECTED_COLOR = "#9c2250";
+/**
+ * 端点圆点 + 读数标签的配色（用户 2026-12-31：每根测量线的两端圆点与标签
+ * 用各自不同的颜色，线本身保持同色）。按测量顺序循环取色；选中时用同色系深色。
+ */
+export const CALIPER_PALETTE: readonly {
+  readonly base: string;
+  readonly selected: string;
+}[] = [
+  { base: "#d6336c", selected: "#9c2250" }, // 玫红（第一条，沿用原色）
+  { base: "#0f8a7e", selected: "#0a5f57" }, // 青绿
+  { base: "#7c3aed", selected: "#5524b8" }, // 紫
+  { base: "#d9730d", selected: "#9a4f05" }, // 橙
+  { base: "#0e93b8", selected: "#086982" }, // 湖蓝
+  { base: "#5f9e16", selected: "#41700c" }, // 草绿
+  { base: "#b23ac0", selected: "#7d2288" }, // 品红紫
+  { base: "#b7432c", selected: "#832c1c" }, // 砖红
+];
+
+const caliperColors = (index: number): { readonly base: string; readonly selected: string } =>
+  CALIPER_PALETTE[((index % CALIPER_PALETTE.length) + CALIPER_PALETTE.length) % CALIPER_PALETTE.length];
 
 const FONT_SIZE_PX = 12;
 const SUB_FONT_SIZE_PX = 9.5;
@@ -401,6 +422,8 @@ type CaliperShapeProps = {
   readonly a: Point;
   readonly b: Point;
   readonly scale: number;
+  /** 第几条测量（决定配色）；草稿传"即将追加的下标" */
+  readonly colorIndex?: number;
   /** 读数标签相对默认位置的拖动位移（mm） */
   readonly labelOffset?: Point;
   readonly selected?: boolean;
@@ -426,6 +449,7 @@ const CaliperShape = ({
   a,
   b,
   scale,
+  colorIndex = 0,
   labelOffset,
   selected = false,
   interactive = false,
@@ -440,7 +464,10 @@ const CaliperShape = ({
   onDelete,
 }: CaliperShapeProps): ReactElement => {
   const px = (value: number): number => value / scale;
-  const color = selected ? CALIPER_SELECTED_COLOR : CALIPER_COLOR;
+  const palette = caliperColors(colorIndex);
+  // 线本身统一色；端点圆点、读数标签、删除钮用这条测量自己的颜色
+  const lineColor = selected ? CALIPER_LINE_SELECTED_COLOR : CALIPER_LINE_COLOR;
+  const color = selected ? palette.selected : palette.base;
   const length = measurementLength({ a, b });
   const ux = length > 1e-6 ? (b.x - a.x) / length : 1;
   const uy = length > 1e-6 ? (b.y - a.y) / length : 0;
@@ -508,7 +535,7 @@ const CaliperShape = ({
         <path
           d={`M ${tickA1.x} ${tickA1.y} L ${tickA2.x} ${tickA2.y} M ${tickB1.x} ${tickB1.y} L ${tickB2.x} ${tickB2.y}`}
           fill="none"
-          stroke={color}
+          stroke={lineColor}
           strokeWidth={1.6}
           vectorEffect="non-scaling-stroke"
           pointerEvents="none"
@@ -519,7 +546,7 @@ const CaliperShape = ({
         y1={a.y}
         x2={b.x}
         y2={b.y}
-        stroke={color}
+        stroke={lineColor}
         strokeWidth={selected ? 2 : 1.6}
         vectorEffect="non-scaling-stroke"
         pointerEvents="none"
@@ -1115,10 +1142,11 @@ export const FootprintAnnotations = ({
             );
           })}
         </g>
-        {measurements.map((measurement) => (
+        {measurements.map((measurement, index) => (
           <CaliperShape
             key={measurement.id}
             id={measurement.id}
+            colorIndex={index}
             a={measurement.a}
             b={measurement.b}
             scale={scale}
@@ -1143,7 +1171,13 @@ export const FootprintAnnotations = ({
           />
         ))}
         {draft !== null ? (
-          <CaliperShape id={null} a={draft.anchor} b={draft.current} scale={scale} />
+          <CaliperShape
+            id={null}
+            colorIndex={measurements.length}
+            a={draft.anchor}
+            b={draft.current}
+            scale={scale}
+          />
         ) : null}
       </g>
     </g>
