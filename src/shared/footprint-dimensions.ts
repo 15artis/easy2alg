@@ -11,6 +11,8 @@ import { footprintViewBounds } from "./preview-layers";
  * 自动推导的尺寸：
  *  - 总宽 / 总高：最大外形 = 焊盘外沿（含旋转后的真实占位）∪ 顶层丝印外框的包围盒
  *    （BGA 等以丝印框定义外形的封装，总尺寸必须按丝印算）；
+ *  - 引脚宽 / 引脚高：只按焊盘外沿算的最大尺寸（“之前的 总宽/总高”），
+ *    仅当与最大外形在该方向上差 ≥ 0.05 mm 时追加，避免与总宽/总高重复刷屏；
  *  - 间距：同一列/同一排焊盘的最小重复中心距 —— 两个方向都有候选时取较小者
  *    （双排封装里较小的是引脚间距，较大的是排距）；
  *  - 排距：另一个方向上重复出现的中心距（如双排封装的左右两排中心距）；
@@ -90,6 +92,8 @@ export const footprintOutlineBounds = (footprint: NormalizedFootprint): Bounds |
 export type FootprintDimensionId =
   | "width"
   | "height"
+  | "pinWidth"
+  | "pinHeight"
   | "pitch"
   | "rowGap"
   | "padSize"
@@ -117,7 +121,7 @@ export type DimensionLabelOffsets = Readonly<
 
 export type LinearDimension = {
   readonly kind: "linear";
-  readonly id: "width" | "height" | "pitch" | "rowGap";
+  readonly id: "width" | "height" | "pinWidth" | "pinHeight" | "pitch" | "rowGap";
   readonly label: string;
   /** 数值（mm）；焊盘尺寸这类组合量取宽度 */
   readonly value: number;
@@ -756,7 +760,19 @@ export const footprintDimensions = (
   const fs = Math.max(span * 0.05, 0.02);
   // 尺寸线离被测特征的距离：要容得下字符高度（上方标注放字、竖排标注以字宽贴线）
   const gap = fs * 2.4;
+  // 同侧多条尺寸线的轨道间距（track 0 在 gap 处，逐轨再外移 1.45×gap）
+  const trackStep = gap * 1.45;
+  const bottomTrack = (index: number): number => box.minY - gap - index * trackStep;
+  const rightTrack = (index: number): number => box.maxX + gap + index * trackStep;
   const result: FootprintDimension[] = [];
+
+  // 引脚之间最大尺寸（只按焊盘外沿）：与最大外形差 ≥0.05 mm 时才单列，
+  // 否则（丝印没超出焊盘）它和总宽/总高数值相同，重复显示只会刷屏。
+  const padBox = footprintPadBounds(footprint);
+  const pinWidth = padBox === null ? width : padBox.maxX - padBox.minX;
+  const pinHeight = padBox === null ? height : padBox.maxY - padBox.minY;
+  const showPinWidth = width - pinWidth >= 0.05;
+  const showPinHeight = height - pinHeight >= 0.05;
 
   result.push(
     buildLinear({
@@ -766,7 +782,7 @@ export const footprintDimensions = (
       side: "bottom",
       from: { x: box.minX, y: box.minY },
       to: { x: box.maxX, y: box.minY },
-      lineAt: box.minY - gap,
+      lineAt: bottomTrack(0),
       fontSize: fs,
       value: width,
     }),
@@ -777,11 +793,41 @@ export const footprintDimensions = (
       side: "right",
       from: { x: box.maxX, y: box.minY },
       to: { x: box.maxX, y: box.maxY },
-      lineAt: box.maxX + gap,
+      lineAt: rightTrack(0),
       fontSize: fs,
       value: height,
     }),
   );
+  if (showPinWidth && padBox !== null) {
+    result.push(
+      buildLinear({
+        id: "pinWidth",
+        label: "引脚宽",
+        orientation: "horizontal",
+        side: "bottom",
+        from: { x: padBox.minX, y: padBox.minY },
+        to: { x: padBox.maxX, y: padBox.minY },
+        lineAt: bottomTrack(1),
+        fontSize: fs,
+        value: pinWidth,
+      }),
+    );
+  }
+  if (showPinHeight && padBox !== null) {
+    result.push(
+      buildLinear({
+        id: "pinHeight",
+        label: "引脚高",
+        orientation: "vertical",
+        side: "right",
+        from: { x: padBox.maxX, y: padBox.minY },
+        to: { x: padBox.maxX, y: padBox.maxY },
+        lineAt: rightTrack(1),
+        fontSize: fs,
+        value: pinHeight,
+      }),
+    );
+  }
 
   const verticalCandidates = pitchCandidates(footprint.pads, "vertical");
   const horizontalCandidates = pitchCandidates(footprint.pads, "horizontal");
@@ -808,11 +854,11 @@ export const footprintDimensions = (
     if (rowGap !== null) {
       const gapOrientation = rowGap.direction;
       const gapSide: DimensionSide = gapOrientation === "vertical" ? "left" : "bottom";
-      // 左侧让给竖直间距，底部让给总宽：第二条线再往外挪一档
+      // 左侧让给竖直间距，底部让给总宽/引脚宽：再往外挪一档
       const gapLineAt =
         gapOrientation === "vertical"
           ? box.minX - (pitch.direction === "vertical" ? gap * 2.2 : gap)
-          : box.minY - gap * 2.2;
+          : bottomTrack(showPinWidth ? 2 : 1);
       const gapPair = pickPair(rowGap, gapSide);
       result.push(
         buildLinear({
@@ -844,10 +890,10 @@ export const footprintDimensions = (
       valueText: callout.valueText,
       text: `${callout.label} ${callout.valueText}`,
       anchor: callout.anchor,
-      // 右侧自上而下排开：放在「总高」尺寸线与竖排文字的更外侧（线在 maxX+gap、
-      // 竖排字占线外约 1.65 字宽），标签不压尺寸线/不压焊盘
+      // 右侧自上而下排开：放在「总高」/「引脚高」尺寸线与竖排文字的更外侧
+      // （有引脚高时线在 track 1，竖排字占线外约 1.65 字宽），标签不压尺寸线/不压焊盘
       textAt: {
-        x: box.maxX + gap + fs * 2.6,
+        x: box.maxX + gap * (showPinHeight ? 2.45 : 1) + fs * 2.6,
         y: box.maxY + gap * 0.95 - index * fs * 1.75,
       },
     });

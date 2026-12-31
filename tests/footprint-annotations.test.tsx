@@ -117,6 +117,7 @@ describe("自动尺寸标注渲染", () => {
     const { container } = render(<Harness caliperActive={false} />);
     expect(textOf(container, "dim-text-width")).toBe("总宽 6.95 mm");
     expect(textOf(container, "dim-text-height")).toBe("总高 4.90 mm");
+    expect(textOf(container, "dim-text-pinHeight")).toBe("引脚高 4.43 mm");
     expect(textOf(container, "dim-text-pitch")).toBe("间距 1.27 mm");
     expect(textOf(container, "dim-text-rowGap")).toBe("排距 5.40 mm");
     expect(textOf(container, "dim-text-padSize")).toBe("焊盘 1.55×0.62 mm");

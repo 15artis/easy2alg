@@ -87,8 +87,15 @@ describe("PCB 自动尺寸：双排 SOIC-8（C7593）", () => {
   const fp = getDemoFootprint("C7593")!;
   const dims = footprintDimensions(fp);
 
-  it("列出 总宽/总高/间距/排距/焊盘 五项，不带孔径（无孔）", () => {
-    expect(dims.map((dim) => dim.id)).toEqual(["width", "height", "pitch", "rowGap", "padSize"]);
+  it("列出 总宽/总高/引脚高/间距/排距/焊盘 六项，不带孔径（无孔）", () => {
+    expect(dims.map((dim) => dim.id)).toEqual([
+      "width",
+      "height",
+      "pinHeight",
+      "pitch",
+      "rowGap",
+      "padSize",
+    ]);
   });
 
   it("总宽取焊盘外沿、总高取更高的丝印外框：6.95 × 4.90 mm", () => {
@@ -110,6 +117,16 @@ describe("PCB 自动尺寸：双排 SOIC-8（C7593）", () => {
     expect(height.to.y).toBeCloseTo(2.45, 6);
     expect(height.lineAt).toBeGreaterThan(footprintPadBounds(fp)!.maxX);
     expect(height.textRotation).toBe(-90);
+
+    // 引脚之间的最大高度（旧口径）仍要显示，排在总高更外侧
+    const pinHeight = linear(dims, "pinHeight");
+    expect(pinHeight.value).toBeCloseTo(4.43, 6);
+    expect(pinHeight.text).toBe("引脚高 4.43 mm");
+    expect(pinHeight.orientation).toBe("vertical");
+    expect(pinHeight.side).toBe("right");
+    expect(pinHeight.from.y).toBeCloseTo(-2.215, 6);
+    expect(pinHeight.to.y).toBeCloseTo(2.215, 6);
+    expect(pinHeight.lineAt).toBeGreaterThan(height.lineAt);
   });
 
   it("间距取较小重复中心距（1.27 竖排），排距取另一方向（5.40 横排）", () => {
@@ -443,6 +460,19 @@ describe("PCB 自动尺寸：总宽/总高取最大外形（焊盘 ∪ 顶层丝
     // 标注文字排在丝印外框之外
     expect(callout(dims, "padSize").textAt.x).toBeGreaterThan(2);
     expect(footprintOutlineBounds(fp)).toEqual({ minX: -2, minY: -1.5, maxX: 2, maxY: 1.5 });
+
+    // 引脚之间的最大尺寸（只按焊盘外沿 1.6 × 0.6）也要单独显示
+    const pinWidth = linear(dims, "pinWidth");
+    expect(pinWidth.label).toBe("引脚宽");
+    expect(pinWidth.value).toBeCloseTo(1.6, 6);
+    expect(pinWidth.from.x).toBeCloseTo(-0.8, 6);
+    expect(pinWidth.to.x).toBeCloseTo(0.8, 6);
+    expect(pinWidth.lineAt).toBeLessThan(width.lineAt);
+    const pinHeightDim = linear(dims, "pinHeight");
+    expect(pinHeightDim.value).toBeCloseTo(0.6, 6);
+    expect(pinHeightDim.lineAt).toBeGreaterThan(height.lineAt);
+    // 右侧标注要让开两条竖直尺寸线
+    expect(callout(dims, "padSize").textAt.x).toBeGreaterThan(pinHeightDim.lineAt);
   });
 
   it("丝印在焊盘内侧时仍按焊盘外沿标注（不被丝印缩小）", () => {
@@ -451,6 +481,9 @@ describe("PCB 自动尺寸：总宽/总高取最大外形（焊盘 ∪ 顶层丝
     });
     expect(linear(footprintDimensions(fp), "width").value).toBeCloseTo(3, 6);
     expect(footprintOutlineBounds(fp)).toEqual({ minX: -1.5, minY: -0.5, maxX: 1.5, maxY: 0.5 });
+    // 最大外形与引脚范围完全重合 → 不重复给出引脚宽/引脚高
+    expect(footprintDimensions(fp).some((dim) => dim.id === "pinWidth")).toBe(false);
+    expect(footprintDimensions(fp).some((dim) => dim.id === "pinHeight")).toBe(false);
   });
 });
 
