@@ -9,6 +9,7 @@ import {
 } from "../src/renderer/src/FootprintAnnotations";
 import {
   footprintDimensions,
+  type DimensionLabelOffsets,
   type FootprintDimensionId,
 } from "../src/shared/footprint-dimensions";
 import type { CaliperMeasurement } from "../src/shared/footprint-measure";
@@ -68,17 +69,20 @@ beforeEach(() => {
   });
 });
 
-/** 带本状态的卡尺宿：onChange 回调保留每次结果，同时驱动重渲染 */
+/** 带本状态的卡尺宿：onChange 回调保留每次结果，同时驱动重渲染；尺寸标签位移同理 */
 const Harness = ({
   caliperActive,
   hidden = new Set<FootprintDimensionId>(),
   onChange,
+  onChangeLabelOffsets,
 }: {
   readonly caliperActive: boolean;
   readonly hidden?: ReadonlySet<FootprintDimensionId>;
   readonly onChange?: (next: readonly CaliperMeasurement[]) => void;
+  readonly onChangeLabelOffsets?: (next: DimensionLabelOffsets) => void;
 }): ReactElement => {
   const [measurements, setMeasurements] = useState<readonly CaliperMeasurement[]>([]);
+  const [labelOffsets, setLabelOffsets] = useState<DimensionLabelOffsets>({});
   return (
     <svg>
       <g transform="scale(1 -1)">
@@ -93,6 +97,11 @@ const Harness = ({
           onChangeMeasurements={(next) => {
             onChange?.(next);
             setMeasurements(next);
+          }}
+          labelOffsets={labelOffsets}
+          onChangeLabelOffsets={(next) => {
+            onChangeLabelOffsets?.(next);
+            setLabelOffsets(next);
           }}
         />
       </g>
@@ -124,6 +133,115 @@ describe("自动尺寸标注渲染", () => {
   it("未激活卡尺时没有测量捕获层", () => {
     const { container } = render(<Harness caliperActive={false} />);
     expect(container.querySelector('[data-testid="caliper-capture"]')).toBeNull();
+  });
+
+  it("QFN 的中央散热焊盘也渲染尺寸标注（中心焊盘 3.20×3.20 mm）", () => {
+    const qfn = getDemoFootprint("C2040")!;
+    const qfnDims = footprintDimensions(qfn);
+    const { container } = render(
+      <svg>
+        <g transform="scale(1 -1)">
+          <FootprintAnnotations
+            footprint={qfn}
+            dimensions={qfnDims}
+            hiddenDimensions={new Set<FootprintDimensionId>()}
+            scale={SCALE}
+            view={VIEW}
+            caliperActive={false}
+            measurements={[]}
+            onChangeMeasurements={() => undefined}
+          />
+        </g>
+      </svg>,
+    );
+    expect(textOf(container, "dim-text-centerPad")).toBe("中心焊盘 3.20×3.20 mm");
+    expect(textOf(container, "dim-text-padSize")).toBe("焊盘 0.75×0.20 mm");
+  });
+});
+
+describe("尺寸标签拖动（用户 2026-12-31）", () => {
+  it("拖动标签：位移落到 0.05 mm 网格，文字跟着平移并画出引线", () => {
+    const onChangeLabelOffsets = vi.fn();
+    const { container } = render(
+      <Harness caliperActive={false} onChangeLabelOffsets={onChangeLabelOffsets} />,
+    );
+    const hit = container.querySelector('[data-testid="dim-label-hit-width"]')!;
+    expect(hit).not.toBeNull();
+    // 标签是 draggable：PanZoom 不会在拖标签时把画布一起平移
+    expect(hit.closest('[data-draggable="true"]')).not.toBeNull();
+    const widthDim = dimensions.find((dim) => dim.id === "width")!;
+    if (widthDim.kind !== "linear") {
+      throw new Error("width should be linear");
+    }
+    expect(textOf(container, "dim-text-width")).toBe("总宽 6.95 mm");
+    expect(container.querySelector('[data-testid="dim-leader-width"]')).toBeNull();
+
+    firePointer(hit, "pointerdown", 0, 0);
+    firePointer(hit, "pointermove", 1.51, -2.02);
+    expect(onChangeLabelOffsets).toHaveBeenLastCalledWith({
+      width: { dx: 1.5, dy: -2 },
+    });
+    firePointer(hit, "pointerup", 1.51, -2.02);
+
+    // 重渲染后文字锚点平移了 (1.5, -2)，并出现接回尺寸线的引线
+    const text = container.querySelector('[data-testid="dim-text-width"]')!;
+    expect(text.getAttribute("transform")).toContain(
+      `translate(${widthDim.textAt.x + 1.5} ${widthDim.textAt.y - 2})`,
+    );
+    expect(container.querySelector('[data-testid="dim-leader-width"]')).not.toBeNull();
+    // 标签命中盒跟着走
+    const hitAfter = container.querySelector('[data-testid="dim-label-hit-width"]')!;
+    expect(hitAfter).not.toBeNull();
+    expect(hitAfter.getAttribute("x")).not.toBeNull();
+  });
+
+  it("标注类标签（焊盘）拖动时引线仍连着被测焊盘", () => {
+    const onChangeLabelOffsets = vi.fn();
+    const { container } = render(
+      <Harness caliperActive={false} onChangeLabelOffsets={onChangeLabelOffsets} />,
+    );
+    const hit = container.querySelector('[data-testid="dim-label-hit-padSize"]')!;
+    firePointer(hit, "pointerdown", 0, 0);
+    firePointer(hit, "pointermove", 2, 1);
+    firePointer(hit, "pointerup", 2, 1);
+    expect(onChangeLabelOffsets).toHaveBeenLastCalledWith({ padSize: { dx: 2, dy: 1 } });
+    const padSize = dimensions.find((dim) => dim.id === "padSize")!;
+    const text = container.querySelector('[data-testid="dim-text-padSize"]')!;
+    if (padSize.kind !== "callout") {
+      throw new Error("padSize should be callout");
+    }
+    expect(text.getAttribute("transform")).toContain(
+      `translate(${padSize.textAt.x + 2} ${padSize.textAt.y + 1})`,
+    );
+    // 标注引线的起点始终是焊盘锚点
+    const mark = container.querySelector('[data-testid="dim-mark-padSize"]')!;
+    const leader = mark.querySelector("line")!;
+    expect(leader.getAttribute("x1")).toBe(String(padSize.anchor.x));
+    expect(leader.getAttribute("y1")).toBe(String(padSize.anchor.y));
+  });
+
+  it("双击标签复位到自动位置（偏移表清空，引线消失）", () => {
+    const onChangeLabelOffsets = vi.fn();
+    const { container } = render(
+      <Harness caliperActive={false} onChangeLabelOffsets={onChangeLabelOffsets} />,
+    );
+    const hit = container.querySelector('[data-testid="dim-label-hit-width"]')!;
+    firePointer(hit, "pointerdown", 0, 0);
+    firePointer(hit, "pointermove", 1, 1);
+    firePointer(hit, "pointerup", 1, 1);
+    expect(onChangeLabelOffsets).toHaveBeenLastCalledWith({ width: { dx: 1, dy: 1 } });
+    expect(container.querySelector('[data-testid="dim-leader-width"]')).not.toBeNull();
+
+    fireEvent.doubleClick(container.querySelector('[data-testid="dim-label-width"]')!);
+    expect(onChangeLabelOffsets).toHaveBeenLastCalledWith({});
+    expect(container.querySelector('[data-testid="dim-leader-width"]')).toBeNull();
+  });
+
+  it("卡尺激活时标签不可拖（整块画布留给测距）", () => {
+    const { container } = render(<Harness caliperActive />);
+    expect(container.querySelector('[data-testid="dim-label-hit-width"]')).toBeNull();
+    expect(container.querySelector('[data-testid="dim-label-hit-padSize"]')).toBeNull();
+    expect(textOf(container, "dim-text-width")).toBe("总宽 6.95 mm");
   });
 });
 
@@ -265,6 +383,39 @@ describe("卡尺：单击定起点、再单击定终点", () => {
   });
 });
 
+describe("卡尺：读数标签拖动", () => {
+  it("拖动读数标签只移动标签（端点与距离不变），双击复位", () => {
+    const onChange = vi.fn();
+    const { container } = render(<Harness caliperActive onChange={onChange} />);
+    const capture = container.querySelector('[data-testid="caliper-capture"]')!;
+    firePointer(capture, "pointerdown", 20, 8);
+    firePointer(capture, "pointermove", 22.5, 8);
+    firePointer(capture, "pointerup", 22.5, 8);
+    const id = (onChange.mock.calls[0][0] as readonly CaliperMeasurement[])[0].id;
+
+    const pill = container.querySelector(`[data-testid="caliper-${id}-pill"]`)!;
+    const beforeX = Number(pill.getAttribute("x"));
+    firePointer(pill, "pointerdown", 0, 0);
+    firePointer(pill, "pointermove", 3, 4);
+    firePointer(pill, "pointerup", 3, 4);
+
+    const saved = onChange.mock.calls.at(-1)![0] as readonly CaliperMeasurement[];
+    expect(saved[0].a).toEqual({ x: 20, y: 8 });
+    expect(saved[0].b).toEqual({ x: 22.5, y: 8 });
+    expect(saved[0].labelOffset).toEqual({ x: 3, y: 4 });
+    const pillAfter = container.querySelector(`[data-testid="caliper-${id}-pill"]`)!;
+    expect(Number(pillAfter.getAttribute("x"))).toBeCloseTo(beforeX + 3, 5);
+    expect(textOf(container, `caliper-${id}-distance`)).toBe("2.50 mm");
+
+    // 双击读数标签：恢复默认位置（去掉 labelOffset）
+    fireEvent.doubleClick(pillAfter);
+    const reset = onChange.mock.calls.at(-1)![0] as readonly CaliperMeasurement[];
+    expect(reset[0].labelOffset).toBeUndefined();
+    const pillReset = container.querySelector(`[data-testid="caliper-${id}-pill"]`)!;
+    expect(Number(pillReset.getAttribute("x"))).toBeCloseTo(beforeX, 5);
+  });
+});
+
 describe("卡尺：删除测量", () => {
   it("× 删除钮只删掉对应那条测量", () => {
     const onChange = vi.fn();
@@ -340,6 +491,35 @@ describe("右侧「尺寸显示」面板", () => {
     );
     expect(getByTestId("dim-pitch").closest("label")?.textContent).toContain("间距");
     expect(getByTestId("dim-pitch").closest("label")?.textContent).toContain("1.27 mm");
+  });
+
+  it("有拖动过的标签时才出现「复位标注」，点击回调 onResetLabels", () => {
+    const onResetLabels = vi.fn();
+    const { getByTestId, queryByTestId, rerender } = render(
+      <DimensionPanel
+        dimensions={dimensions}
+        hidden={new Set<FootprintDimensionId>()}
+        onToggle={() => undefined}
+        onShowAll={() => undefined}
+        onHideAll={() => undefined}
+        movedCount={0}
+        onResetLabels={onResetLabels}
+      />,
+    );
+    expect(queryByTestId("dims-reset-labels")).toBeNull();
+    rerender(
+      <DimensionPanel
+        dimensions={dimensions}
+        hidden={new Set<FootprintDimensionId>()}
+        onToggle={() => undefined}
+        onShowAll={() => undefined}
+        onHideAll={() => undefined}
+        movedCount={2}
+        onResetLabels={onResetLabels}
+      />,
+    );
+    fireEvent.click(getByTestId("dims-reset-labels"));
+    expect(onResetLabels).toHaveBeenCalledTimes(1);
   });
 });
 

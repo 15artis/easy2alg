@@ -13,12 +13,16 @@ import { footprintViewBounds } from "./preview-layers";
  *  - 间距：同一列/同一排焊盘的最小重复中心距 —— 两个方向都有候选时取较小者
  *    （双排封装里较小的是引脚间距，较大的是排距）；
  *  - 排距：另一个方向上重复出现的中心距（如双排封装的左右两排中心距）；
- *  - 焊盘：出现次数最多的焊盘尺寸（按旋转后的实际占位算 W×H）；
- *  - 孔径：源数据里存在的孔（独立机械孔 + 带孔焊盘）中最常见的直径。
+ *  - 焊盘：出现次数最多的焊盘尺寸（按物理尺寸归组，W×H 与 H×W 视为同一种脚；
+ *    正圆写 Ød）；另外补标特殊焊盘 —— 中央/散热大焊盘、成组的其它尺寸焊盘
+ *    （如 USB-C 外壳脚）—— 避免只看到引脚而漏掉中间的焊盘；
+ *  - 孔径：源数据里存在的孔（独立机械孔 + 带孔焊盘）中最常见的直径（槽孔写 W×H）。
  *
  * 坐标系约定：宽/高/间距沿 x 为 horizontal、沿 y 为 vertical；`side` 表示尺寸线
  * 画在被测特征哪一侧；文本锚点 `textAt` 在构造时就定好（y 向上），渲染与包围盒
  * 共用它，避免两边各算一套偏移导致文字压线或取景裁字。
+ * 标签可被用户拖动（`DimensionLabelOffset`），默认位置不动；拖动只影响渲染，
+ * 不影响取景（`footprintDimensionViewBounds`）。
  */
 
 export type FootprintDimensionId =
@@ -27,10 +31,27 @@ export type FootprintDimensionId =
   | "pitch"
   | "rowGap"
   | "padSize"
+  | "centerPad"
+  | "largePad"
+  | "altPad1"
+  | "altPad2"
   | "hole";
+
+export type CalloutDimensionId = "padSize" | "centerPad" | "largePad" | "altPad1" | "altPad2" | "hole";
 
 export type DimensionOrientation = "horizontal" | "vertical";
 export type DimensionSide = "top" | "bottom" | "left" | "right";
+
+/** 标签相对默认位置的拖动位移（世界坐标 mm，y 向上） */
+export type DimensionLabelOffset = {
+  readonly dx: number;
+  readonly dy: number;
+};
+
+/** 按器件保存的标签位移表；缺省项 = 默认位置 */
+export type DimensionLabelOffsets = Readonly<
+  Partial<Record<FootprintDimensionId, DimensionLabelOffset>>
+>;
 
 export type LinearDimension = {
   readonly kind: "linear";
@@ -58,7 +79,7 @@ export type LinearDimension = {
 
 export type CalloutDimension = {
   readonly kind: "callout";
-  readonly id: "padSize" | "hole";
+  readonly id: CalloutDimensionId;
   readonly label: string;
   readonly value: number;
   readonly valueText: string;
@@ -160,26 +181,153 @@ export const footprintPadBounds = (footprint: NormalizedFootprint): Bounds | nul
   return { minX, minY, maxX, maxY };
 };
 
-/** 焊盘按旋转后的实际占位给出的视觉尺寸（旋转 90/270 时交换 W/H） */
+/** 焊盘按旋转后的实际占位给出的视觉尺寸（旋转 90/270 时交换 W/H；任意角度取包围盒） */
 const visualPadSize = (pad: NormalizedPad): { readonly w: number; readonly h: number } => {
-  if (pad.shape === "polygon" && pad.polygon.length >= 3) {
-    let minX = Number.POSITIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
-    let maxX = Number.NEGATIVE_INFINITY;
-    let maxY = Number.NEGATIVE_INFINITY;
-    for (const point of pad.polygon) {
-      minX = Math.min(minX, point.x);
-      minY = Math.min(minY, point.y);
-      maxX = Math.max(maxX, point.x);
-      maxY = Math.max(maxY, point.y);
-    }
-    return { w: maxX - minX, h: maxY - minY };
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const corner of padCorners(pad)) {
+    minX = Math.min(minX, corner.x);
+    minY = Math.min(minY, corner.y);
+    maxX = Math.max(maxX, corner.x);
+    maxY = Math.max(maxY, corner.y);
   }
-  const normalized = ((Math.round(pad.rotation) % 180) + 180) % 180;
-  return normalized === 90
-    ? { w: pad.height, h: pad.width }
-    : { w: pad.width, h: pad.height };
+  return { w: maxX - minX, h: maxY - minY };
 };
+
+type PadSizeGroup = {
+  readonly w: number;
+  readonly h: number;
+  readonly count: number;
+  readonly area: number;
+  /** 全部是正圆（可写成 Ød） */
+  readonly circular: boolean;
+  /** 全部是多边形焊盘（非矩形轮廓，按外框取 W×H） */
+  readonly polygon: boolean;
+  /** 代表焊盘（右上角那一只）的中心 */
+  readonly anchor: Point;
+  readonly members: readonly NormalizedPad[];
+};
+
+const padSizeKey = (w: number, h: number): string =>
+  `${Math.min(round3(w), round3(h)).toFixed(3)}x${Math.max(round3(w), round3(h)).toFixed(3)}`;
+
+/**
+ * 按"物理尺寸"分组统计焊盘：QFN 四边的脚长宽一样、只是横竖方向不同，
+ * 必须把 W×H 与 H×W 归成同一组（否则会误报两种焊盘）。
+ * 显示时的 W×H 取该组多数焊盘的视觉朝向（同数时取宽 > 高）。
+ * 出现次数降序，同次数取面积大的。
+ */
+const collectPadGroups = (pads: readonly NormalizedPad[]): readonly PadSizeGroup[] => {
+  const groups = new Map<
+    string,
+    {
+      /** 第一种焊盘的视觉朝向（单只焊盘时保留它自己的方向） */
+      readonly firstW: number;
+      readonly firstH: number;
+      wideCount: number;
+      tallCount: number;
+      count: number;
+      circular: boolean;
+      polygon: boolean;
+      anchor: Point;
+      bestScore: number;
+      members: NormalizedPad[];
+    }
+  >();
+  for (const pad of pads) {
+    const { w, h } = visualPadSize(pad);
+    const rw = round3(w);
+    const rh = round3(h);
+    const key = padSizeKey(rw, rh);
+    const score = pad.center.x + pad.center.y;
+    const circular = pad.shape === "circle" && Math.abs(rw - rh) <= 0.02;
+    const polygon = pad.shape === "polygon" && pad.polygon.length >= 3;
+    const wide = rw >= rh;
+    const existing = groups.get(key);
+    if (existing === undefined) {
+      groups.set(key, {
+        firstW: rw,
+        firstH: rh,
+        wideCount: wide ? 1 : 0,
+        tallCount: wide ? 0 : 1,
+        count: 1,
+        circular,
+        polygon,
+        anchor: { ...pad.center },
+        bestScore: score,
+        members: [pad],
+      });
+    } else {
+      existing.count += 1;
+      if (wide) existing.wideCount += 1;
+      else existing.tallCount += 1;
+      existing.circular = existing.circular && circular;
+      existing.polygon = existing.polygon && polygon;
+      existing.members.push(pad);
+      if (score > existing.bestScore) {
+        existing.bestScore = score;
+        existing.anchor = { ...pad.center };
+      }
+    }
+  }
+  return [...groups.values()]
+    .map((group) => {
+      const useWide = group.count === 1 ? group.firstW >= group.firstH : group.wideCount >= group.tallCount;
+      const w = useWide
+        ? Math.max(group.firstW, group.firstH)
+        : Math.min(group.firstW, group.firstH);
+      const h = useWide
+        ? Math.min(group.firstW, group.firstH)
+        : Math.max(group.firstW, group.firstH);
+      return {
+        w,
+        h,
+        count: group.count,
+        area: w * h,
+        circular: group.circular,
+        polygon: group.polygon,
+        anchor: group.anchor,
+        members: group.members,
+      };
+    })
+    .sort((a, b) => b.count - a.count || b.area - a.area || b.w - a.w || b.h - a.h);
+};
+
+/** 一组以外其余焊盘的包围盒；没有其余焊盘返回 null */
+const boundsExcluding = (
+  pads: readonly NormalizedPad[],
+  excluded: readonly NormalizedPad[],
+): Bounds | null => {
+  const skipped = new Set(excluded);
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const pad of pads) {
+    if (skipped.has(pad)) {
+      continue;
+    }
+    for (const corner of padCorners(pad)) {
+      minX = Math.min(minX, corner.x);
+      minY = Math.min(minY, corner.y);
+      maxX = Math.max(maxX, corner.x);
+      maxY = Math.max(maxY, corner.y);
+    }
+  }
+  return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+};
+
+/** 焊盘尺寸文字：正圆写 Ød，其余写 W×H */
+export const formatPadSize = (size: {
+  readonly w: number;
+  readonly h: number;
+  readonly circular: boolean;
+}): string =>
+  size.circular && Math.abs(size.w - size.h) <= 0.02
+    ? `Ø${size.w.toFixed(2)} mm`
+    : `${size.w.toFixed(2)}×${size.h.toFixed(2)} mm`;
 
 type PitchCandidate = {
   /** 焊盘沿这个方向排布（vertical = 沿 y 叠放，尺寸线竖直） */
@@ -356,60 +504,151 @@ const buildLinear = (args: {
   };
 };
 
-const representativePadSize = (
-  pads: readonly NormalizedPad[],
-): { readonly w: number; readonly h: number; readonly anchor: Point } | null => {
-  const groups = new Map<
-    string,
-    { readonly w: number; readonly h: number; count: number; anchor: Point; bestScore: number }
-  >();
-  for (const pad of pads) {
-    const { w, h } = visualPadSize(pad);
-    const key = `${w.toFixed(3)}x${h.toFixed(3)}`;
-    const score = pad.center.x + pad.center.y;
-    const existing = groups.get(key);
-    if (existing === undefined) {
-      groups.set(key, { w, h, count: 1, anchor: { ...pad.center }, bestScore: score });
-    } else {
-      existing.count += 1;
-      if (score > existing.bestScore) {
-        existing.bestScore = score;
-        existing.anchor = { ...pad.center };
-      }
-    }
-  }
-  const best = [...groups.values()].sort((a, b) => b.count - a.count)[0];
-  return best === undefined
-    ? null
-    : { w: round3(best.w), h: round3(best.h), anchor: best.anchor };
+type RawCallout = {
+  readonly id: CalloutDimensionId;
+  readonly label: string;
+  readonly value: number;
+  readonly valueText: string;
+  readonly anchor: Point;
 };
 
-const representativeHole = (
-  footprint: NormalizedFootprint,
-): { readonly diameter: number; readonly anchor: Point } | null => {
-  const holes: { readonly center: Point; readonly diameter: number }[] = [];
-  for (const pad of footprint.pads) {
-    if (pad.holeWidth > 0) {
-      holes.push({ center: pad.center, diameter: Math.max(pad.holeWidth, pad.holeHeight) });
+/**
+ * 焊盘尺寸标注：主尺寸（出现次数最多的那一组）+ 特殊焊盘。
+ * 特殊焊盘（用户 2026-12-31「中间的焊盘没有显示尺寸，还需要考虑其他焊盘的特殊性」）：
+ *  - 单个大焊盘（面积 ≥ 主尺寸 1.8 倍）落在其余焊盘包围盒中部 → "中心焊盘"
+ *    （QFN/DFN 的散热焊盘），落在边缘 → "大焊盘"（如 SOT-89 的散热片）；
+ *  - 出现 ≥ 2 次、尺寸与主尺寸不同的另一组焊盘（如 USB-C 外壳脚）→
+ *    "大焊盘" / "小焊盘" / "异形焊盘"；最多列 2 组，避免零星杂脚刷屏。
+ */
+const padCallouts = (footprint: NormalizedFootprint): readonly RawCallout[] => {
+  const pads = footprint.pads;
+  if (pads.length === 0) {
+    return [];
+  }
+  const groups = collectPadGroups(pads);
+  const dominant = groups[0];
+  const callouts: RawCallout[] = [
+    {
+      id: "padSize",
+      label: "焊盘",
+      value: dominant.w,
+      valueText: formatPadSize(dominant),
+      anchor: dominant.anchor,
+    },
+  ];
+  const extras = groups
+    .slice(1)
+    .filter((group) => group.count >= 2 || group.area >= dominant.area * 1.8)
+    .sort((a, b) => b.area - a.area || b.count - a.count)
+    .slice(0, 2);
+  const usedLabels = new Set<string>(["焊盘"]);
+  const uniqueLabel = (base: string): string => {
+    if (!usedLabels.has(base)) {
+      usedLabels.add(base);
+      return base;
     }
+    let index = 2;
+    while (usedLabels.has(`${base}${index}`)) {
+      index += 1;
+    }
+    const label = `${base}${index}`;
+    usedLabels.add(label);
+    return label;
+  };
+  let altIndex = 0;
+  for (const group of extras) {
+    let id: CalloutDimensionId;
+    let baseLabel: string;
+    if (group.count === 1) {
+      const others = boundsExcluding(pads, group.members);
+      let inside = false;
+      if (others !== null) {
+        const spanX = others.maxX - others.minX;
+        const spanY = others.maxY - others.minY;
+        inside =
+          spanX > 0 &&
+          spanY > 0 &&
+          group.anchor.x > others.minX + spanX * 0.1 &&
+          group.anchor.x < others.maxX - spanX * 0.1 &&
+          group.anchor.y > others.minY + spanY * 0.1 &&
+          group.anchor.y < others.maxY - spanY * 0.1;
+      }
+      if (inside) {
+        id = "centerPad";
+        baseLabel = "中心焊盘";
+      } else {
+        id = "largePad";
+        baseLabel = "大焊盘";
+      }
+    } else {
+      altIndex += 1;
+      id = altIndex === 1 ? "altPad1" : "altPad2";
+      baseLabel =
+        group.area > dominant.area * 1.05
+          ? "大焊盘"
+          : group.area < dominant.area * 0.95
+            ? "小焊盘"
+            : group.polygon
+              ? "异形焊盘"
+              : "焊盘";
+    }
+    callouts.push({
+      id,
+      label: uniqueLabel(baseLabel),
+      value: group.w,
+      valueText: formatPadSize(group),
+      anchor: group.anchor,
+    });
+  }
+  return callouts;
+};
+
+/** 最常见孔径（含带孔焊盘与独立机械孔）；异形孔（槽孔）按 W×H 写 */
+const holeCallout = (footprint: NormalizedFootprint): RawCallout | null => {
+  const holes: { readonly center: Point; readonly width: number; readonly height: number }[] = [];
+  for (const pad of footprint.pads) {
+    if (pad.holeWidth <= 0 && pad.holeHeight <= 0) {
+      continue;
+    }
+    const normalized = ((Math.round(pad.rotation) % 180) + 180) % 180;
+    const hw = normalized === 90 ? pad.holeHeight : pad.holeWidth;
+    const hh = normalized === 90 ? pad.holeWidth : pad.holeHeight;
+    holes.push({
+      center: pad.center,
+      width: Math.max(hw, hh),
+      height: Math.min(hw, hh),
+    });
   }
   for (const hole of footprint.holes) {
-    holes.push({ center: hole.center, diameter: hole.diameter });
+    holes.push({ center: hole.center, width: hole.diameter, height: hole.diameter });
   }
   if (holes.length === 0) {
     return null;
   }
   const groups = new Map<
     string,
-    { readonly diameter: number; count: number; anchor: Point; bestScore: number }
+    {
+      readonly width: number;
+      readonly height: number;
+      count: number;
+      anchor: Point;
+      bestScore: number;
+    }
   >();
   for (const hole of holes) {
-    const diameter = round3(hole.diameter);
-    const key = diameter.toFixed(3);
+    const width = round3(hole.width);
+    const height = round3(hole.height);
+    const key = `${width.toFixed(3)}x${height.toFixed(3)}`;
     const score = hole.center.x + hole.center.y;
     const existing = groups.get(key);
     if (existing === undefined) {
-      groups.set(key, { diameter, count: 1, anchor: { ...hole.center }, bestScore: score });
+      groups.set(key, {
+        width,
+        height,
+        count: 1,
+        anchor: { ...hole.center },
+        bestScore: score,
+      });
     } else {
       existing.count += 1;
       if (score > existing.bestScore) {
@@ -418,8 +657,23 @@ const representativeHole = (
       }
     }
   }
-  const best = [...groups.values()].sort((a, b) => b.count - a.count)[0];
-  return best === undefined ? null : { diameter: best.diameter, anchor: best.anchor };
+  const best = [...groups.values()].sort(
+    (a, b) => b.count - a.count || b.width * b.height - a.width * a.height,
+  )[0];
+  if (best === undefined) {
+    return null;
+  }
+  const valueText =
+    Math.abs(best.width - best.height) <= 0.02
+      ? `Ø${best.width.toFixed(2)} mm`
+      : `${best.width.toFixed(2)}×${best.height.toFixed(2)} mm`;
+  return {
+    id: "hole",
+    label: "孔径",
+    value: best.width,
+    valueText,
+    anchor: best.anchor,
+  };
 };
 
 /**
@@ -513,34 +767,28 @@ export const footprintDimensions = (
     }
   }
 
-  const padSize = representativePadSize(footprint.pads);
-  if (padSize !== null) {
-    const valueText = `${padSize.w.toFixed(2)}×${padSize.h.toFixed(2)} mm`;
-    result.push({
-      kind: "callout",
-      id: "padSize",
-      label: "焊盘",
-      value: padSize.w,
-      valueText,
-      text: `焊盘 ${valueText}`,
-      anchor: padSize.anchor,
-      textAt: { x: box.maxX + gap * 0.95, y: box.maxY + gap * 0.95 },
-    });
-  }
-  const hole = representativeHole(footprint);
+  const callouts: RawCallout[] = [...padCallouts(footprint)];
+  const hole = holeCallout(footprint);
   if (hole !== null) {
-    const valueText = `Ø${hole.diameter.toFixed(2)} mm`;
+    callouts.push(hole);
+  }
+  callouts.forEach((callout, index) => {
     result.push({
       kind: "callout",
-      id: "hole",
-      label: "孔径",
-      value: hole.diameter,
-      valueText,
-      text: `孔径 ${valueText}`,
-      anchor: hole.anchor,
-      textAt: { x: box.maxX + gap * 0.95, y: box.maxY + gap * 0.95 - fs * 1.7 },
+      id: callout.id,
+      label: callout.label,
+      value: callout.value,
+      valueText: callout.valueText,
+      text: `${callout.label} ${callout.valueText}`,
+      anchor: callout.anchor,
+      // 右侧自上而下排开：放在「总高」尺寸线与竖排文字的更外侧（线在 maxX+gap、
+      // 竖排字占线外约 1.65 字宽），标签不压尺寸线/不压焊盘
+      textAt: {
+        x: box.maxX + gap + fs * 2.6,
+        y: box.maxY + gap * 0.95 - index * fs * 1.75,
+      },
     });
-  }
+  });
   return result;
 };
 
@@ -616,4 +864,83 @@ export const footprintDimensionViewBounds = (
     maxX: Math.max(base.maxX, box.maxX + pad),
     maxY: Math.max(base.maxY, box.maxY + pad),
   };
+};
+
+/* ---------- 标签拖动定位（用户 2026-12-31：像 CAD 一样把标注拖到不挡焊盘的位置） ---------- */
+
+/** 标签拖动落点网格（mm） */
+export const DIMENSION_LABEL_GRID_MM = 0.05;
+
+/** 拖动后的文本锚点：默认 textAt + 偏移 */
+export const shiftedDimensionTextAt = (
+  dim: FootprintDimension,
+  offset: DimensionLabelOffset | undefined,
+): Point =>
+  offset === undefined || (offset.dx === 0 && offset.dy === 0)
+    ? { x: dim.textAt.x, y: dim.textAt.y }
+    : { x: dim.textAt.x + offset.dx, y: dim.textAt.y + offset.dy };
+
+/**
+ * 标签文字的实际占位盒（世界坐标 mm，y 向上）。渲染层的命中矩形、引线终点与测试
+ * 共用这一份口径 —— 渲染与命中各算一套就会出现"点不到 / 引线悬空"。
+ */
+export const dimensionLabelBox = (
+  dim: FootprintDimension,
+  fontSize: number,
+  offset?: DimensionLabelOffset,
+): Bounds => {
+  const fs = fontSize;
+  const at = shiftedDimensionTextAt(dim, offset);
+  const width = estimateTextWidth(dim.text, fs);
+  if (dim.kind === "linear" && dim.orientation === "vertical") {
+    // rotate(-90) 竖排：沿 y 居中展开，字身向左
+    return {
+      minX: at.x - fs * 1.05,
+      maxX: at.x + fs * 0.25,
+      minY: at.y - width / 2,
+      maxY: at.y + width / 2,
+    };
+  }
+  if (dim.kind === "linear") {
+    return {
+      minX: at.x - width / 2,
+      maxX: at.x + width / 2,
+      minY: at.y - fs * 0.3,
+      maxY: at.y + fs * 1.05,
+    };
+  }
+  return {
+    minX: at.x - fs * 0.15,
+    maxX: at.x + width + fs * 0.15,
+    minY: at.y - fs * 0.3,
+    maxY: at.y + fs * 1.05,
+  };
+};
+
+/** 标签被拖离原位后，引线接回被测特征的那一点（线性尺寸接尺寸线中点附近） */
+export const dimensionLeaderAnchor = (dim: FootprintDimension): Point => {
+  if (dim.kind === "callout") {
+    return { x: dim.anchor.x, y: dim.anchor.y };
+  }
+  return dim.orientation === "horizontal"
+    ? { x: dim.textAt.x, y: dim.lineAt }
+    : { x: dim.lineAt, y: dim.textAt.y };
+};
+
+/** 点到包围盒的最近点（引线从被测点接到标签盒边缘，不插进文字里） */
+export const nearestPointOnBounds = (
+  box: Bounds,
+  point: Point,
+): Point => ({
+  x: Math.min(Math.max(point.x, box.minX), box.maxX),
+  y: Math.min(Math.max(point.y, box.minY), box.maxY),
+});
+
+/** 拖动偏移落到 0.05 mm 网格；贴近默认位置（半格内）直接归零，方便磁吸复位 */
+export const snapDimensionLabelOffset = (offset: DimensionLabelOffset): DimensionLabelOffset => {
+  const snap = (value: number): number => {
+    const quantized = Math.round(value / DIMENSION_LABEL_GRID_MM) * DIMENSION_LABEL_GRID_MM;
+    return Math.abs(quantized) < DIMENSION_LABEL_GRID_MM ? 0 : round3(quantized);
+  };
+  return { dx: snap(offset.dx), dy: snap(offset.dy) };
 };

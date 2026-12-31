@@ -87,6 +87,7 @@ import {
 import {
   footprintDimensionViewBounds,
   footprintDimensions,
+  type DimensionLabelOffsets,
   type FootprintDimensionId,
 } from "../../shared/footprint-dimensions";
 import type { CaliperMeasurement } from "../../shared/footprint-measure";
@@ -316,9 +317,10 @@ const basenameOf = (filePath: string): string => filePath.split(/[\\/]/).pop() ?
  */
 const EDIT_STEP_IDLE_MS = 400;
 
-/** PCB 尺寸标注：该器件没隐藏过任何尺寸 / 还没量过任何距离时的稳定空引用 */
+/** PCB 尺寸标注：该器件没隐藏过任何尺寸 / 还没量过任何距离 / 没拖过任何标签时的稳定空引用 */
 const NO_HIDDEN_DIMENSIONS: ReadonlySet<FootprintDimensionId> = new Set();
 const NO_MEASUREMENTS: readonly CaliperMeasurement[] = [];
+const NO_LABEL_OFFSETS: DimensionLabelOffsets = {};
 
 const libraryNameOf = (sourcePath: string): string => {
   const base = sourcePath.split(/[\\/]/).pop() ?? sourcePath;
@@ -1093,6 +1095,13 @@ const ConverterPage = ({
   const [measurementsByDevice, setMeasurementsByDevice] = useState<
     Readonly<Record<string, readonly CaliperMeasurement[]>>
   >({});
+  /**
+   * 尺寸标签的拖动位移：按器件保存（用户 2026-12-31 要求像 CAD 一样把标注拖到
+   * 不挡焊盘的位置）。缺省 = 自动排布位置。
+   */
+  const [dimensionLabelsByDevice, setDimensionLabelsByDevice] = useState<
+    Readonly<Record<string, DimensionLabelOffsets>>
+  >({});
   /** 卡尺工具是否激活（画布进入测量态，左键拖动 = 拉测量线） */
   const [caliperMode, setCaliperMode] = useState(false);
   // 每个器件的手工调整（符号元素位移）与输出改名。
@@ -1369,6 +1378,14 @@ const ConverterPage = ({
     selected === null ? NO_HIDDEN_DIMENSIONS : (hiddenDimensions[selected.id] ?? NO_HIDDEN_DIMENSIONS);
   const measurements =
     selected === null ? NO_MEASUREMENTS : (measurementsByDevice[selected.id] ?? NO_MEASUREMENTS);
+  const dimensionLabelOffsets =
+    selected === null
+      ? NO_LABEL_OFFSETS
+      : (dimensionLabelsByDevice[selected.id] ?? NO_LABEL_OFFSETS);
+  /** 被拖动过位置的标签数（只算当前封装仍存在的尺寸 id） */
+  const movedDimensionLabels = footprintDims.filter(
+    (dim) => dimensionLabelOffsets[dim.id] !== undefined,
+  ).length;
 
   const updateHiddenDimensions = (
     updater: (current: ReadonlySet<FootprintDimensionId>) => ReadonlySet<FootprintDimensionId>,
@@ -1408,6 +1425,15 @@ const ConverterPage = ({
     setMeasurementsByDevice((all) => ({ ...all, [deviceId]: next }));
   };
   const clearMeasurements = (): void => setDeviceMeasurements([]);
+  const setDeviceDimensionLabels = (next: DimensionLabelOffsets): void => {
+    if (selected === null) {
+      return;
+    }
+    const deviceId = selected.id;
+    setDimensionLabelsByDevice((all) => ({ ...all, [deviceId]: next }));
+  };
+  /** 把该器件拖动过的尺寸标签全部移回默认位置 */
+  const resetDimensionLabels = (): void => setDeviceDimensionLabels(NO_LABEL_OFFSETS);
 
   // 卡尺工具只在 PCB 页有意义：切到原理图 / 当前器件没封装时退出测量态
   useEffect(() => {
@@ -3490,6 +3516,8 @@ const ConverterPage = ({
                     measurements={measurements}
                     onChangeMeasurements={setDeviceMeasurements}
                     onExitCaliper={() => setCaliperMode(false)}
+                    labelOffsets={dimensionLabelOffsets}
+                    onChangeLabelOffsets={setDeviceDimensionLabels}
                   />
                 </>
               )}
@@ -3681,6 +3709,8 @@ const ConverterPage = ({
                 onToggle={toggleDimension}
                 onShowAll={showAllDimensions}
                 onHideAll={hideAllDimensions}
+                movedCount={movedDimensionLabels}
+                onResetLabels={resetDimensionLabels}
               />
             </InspectorSection>
             <InspectorSection id="layers" title="图层显示" collapsed={collapsedSections.includes("layers")} onToggle={toggleSection}>

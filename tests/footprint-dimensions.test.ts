@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  dimensionFontSize,
+  dimensionLabelBox,
+  dimensionLeaderAnchor,
   dimensionsBounds,
   footprintDimensionViewBounds,
   footprintDimensions,
   footprintPadBounds,
+  nearestPointOnBounds,
+  shiftedDimensionTextAt,
+  snapDimensionLabelOffset,
   type CalloutDimension,
   type FootprintDimension,
   type LinearDimension,
@@ -221,6 +227,177 @@ describe("PCB 自动尺寸：孔径", () => {
       holes: [{ center: { x: 0, y: 0 }, diameter: 1.6 }],
     });
     expect(callout(footprintDimensions(fp), "hole").valueText).toBe("Ø1.60 mm");
+  });
+});
+
+describe("PCB 自动尺寸：特殊焊盘（中心/大焊盘、多种尺寸、圆盘、槽孔）", () => {
+  it("QFN（C2040）补出中央散热焊盘：中心焊盘 3.20×3.20 mm，排在引脚焊盘下面一行", () => {
+    const fp = getDemoFootprint("C2040")!;
+    const dims = footprintDimensions(fp);
+    expect(dims.map((dim) => dim.id)).toEqual([
+      "width",
+      "height",
+      "pitch",
+      "rowGap",
+      "padSize",
+      "centerPad",
+    ]);
+    const center = callout(dims, "centerPad");
+    expect(center.label).toBe("中心焊盘");
+    expect(center.valueText).toBe("3.20×3.20 mm");
+    expect(center.text).toBe("中心焊盘 3.20×3.20 mm");
+    expect(center.anchor).toEqual({ x: 0, y: 0 });
+    // 标签在焊盘包围盒右外侧，与焊盘标注同列向下排开，不压字
+    expect(center.textAt.x).toBeCloseTo(callout(dims, "padSize").textAt.x, 6);
+    expect(center.textAt.x).toBeGreaterThan(footprintPadBounds(fp)!.maxX);
+    expect(center.textAt.y).toBeLessThan(callout(dims, "padSize").textAt.y);
+  });
+
+  it("QFN（C163691）四边不同朝向的脚归成一种焊盘尺寸，中央大焊盘单独标", () => {
+    const fp = getDemoFootprint("C163691")!;
+    const dims = footprintDimensions(fp);
+    // 左/右列与上/下排的视觉 W×H 相反，但物理尺寸相同 → 只能有一个焊盘尺寸组
+    expect(callout(dims, "padSize").valueText).toBe("0.80×0.28 mm");
+    expect(dims.filter((dim) => dim.kind === "callout").map((dim) => dim.id)).toEqual([
+      "padSize",
+      "centerPad",
+    ]);
+    expect(callout(dims, "centerPad").valueText).toBe("3.35×3.35 mm");
+  });
+
+  it("USB-C（C20197）的 16 个信号脚 + 4 个外壳大脚：外壳脚作为第二组焊盘尺寸", () => {
+    const fp = getDemoFootprint("C20197")!;
+    const dims = footprintDimensions(fp);
+    expect(callout(dims, "padSize").valueText).toBe("0.30×1.15 mm");
+    const large = callout(dims, "altPad1");
+    expect(large.label).toBe("大焊盘");
+    expect(large.valueText).toBe("1.25×1.55 mm");
+    expect(large.text).toBe("大焊盘 1.25×1.55 mm");
+    // 代表焊盘取右上角那只外壳脚
+    expect(large.anchor).toEqual({ x: 4.55, y: 1.75 });
+    // 两个机械定位孔 Ø0.65
+    expect(callout(dims, "hole").valueText).toBe("Ø0.65 mm");
+    // 多个标注纵向排开，互不重叠
+    const callouts = dims.filter(
+      (dim): dim is CalloutDimension => dim.kind === "callout",
+    );
+    for (let i = 1; i < callouts.length; i += 1) {
+      expect(callouts[i].textAt.y).toBeLessThan(callouts[i - 1].textAt.y);
+    }
+  });
+
+  it("独立的大焊盘不在引脚包围盒中部（如 SOT-89 散热片）叫大焊盘，不叫中心焊盘", () => {
+    const fp = footprintOf([
+      pad("1", -1, -1, 0.5, 0.5),
+      pad("2", 1, -1, 0.5, 0.5),
+      pad("3", 0, 1, 1.5, 1.5),
+    ]);
+    const dims = footprintDimensions(fp);
+    const large = callout(dims, "largePad");
+    expect(large.label).toBe("大焊盘");
+    expect(large.valueText).toBe("1.50×1.50 mm");
+    expect(dims.some((dim) => dim.id === "centerPad")).toBe(false);
+  });
+
+  it("零星单只不同尺寸的焊盘（如 1 脚略大）不刷屏成额外标注", () => {
+    const fp = footprintOf([
+      pad("1", -1, 0, 0.6, 0.6),
+      pad("2", 1, 0, 0.55, 0.55),
+      pad("3", 2, 0, 0.55, 0.55),
+    ]);
+    const dims = footprintDimensions(fp);
+    expect(dims.filter((dim) => dim.kind === "callout").map((dim) => dim.id)).toEqual(["padSize"]);
+    expect(callout(dims, "padSize").valueText).toBe("0.55×0.55 mm");
+  });
+
+  it("正圆焊盘写 Ød，方形/矩形照常写 W×H", () => {
+    const circular = footprintOf([
+      pad("1", -1, 0, 1.5, 1.5, { shape: "circle" }),
+      pad("2", 1, 0, 1.5, 1.5, { shape: "circle" }),
+    ]);
+    expect(callout(footprintDimensions(circular), "padSize").valueText).toBe("Ø1.50 mm");
+    expect(callout(footprintDimensions(circular), "padSize").text).toBe("焊盘 Ø1.50 mm");
+
+    const square = footprintOf([pad("1", 0, 0, 1.5, 1.5)]);
+    expect(callout(footprintDimensions(square), "padSize").valueText).toBe("1.50×1.50 mm");
+  });
+
+  it("槽孔（椭圆孔）按 W×H 写，圆孔仍写 Ød", () => {
+    const slotted = footprintOf([
+      pad("1", 0, 0, 2.4, 1.4, { holeWidth: 1.2, holeHeight: 0.6 }),
+    ]);
+    const hole = callout(footprintDimensions(slotted), "hole");
+    expect(hole.valueText).toBe("1.20×0.60 mm");
+    expect(hole.text).toBe("孔径 1.20×0.60 mm");
+  });
+
+  it("多边形焊盘按外框给尺寸", () => {
+    const fp = footprintOf([
+      pad("1", 0, 0, 1, 1, {
+        shape: "polygon",
+        polygon: [
+          { x: -1, y: -0.5 },
+          { x: 1, y: -0.5 },
+          { x: 0, y: 1 },
+        ],
+      }),
+    ]);
+    expect(callout(footprintDimensions(fp), "padSize").valueText).toBe("2.00×1.50 mm");
+  });
+});
+
+describe("尺寸标签拖动几何（用户 2026-12-31）", () => {
+  const fp = getDemoFootprint("C7593")!;
+  const dims = footprintDimensions(fp);
+  const fs = dimensionFontSize(fp);
+
+  it("拖动偏移纯平移标签盒与文本锚点；未偏移时为默认位置", () => {
+    const width = linear(dims, "width");
+    const base = dimensionLabelBox(width, fs);
+    const shifted = dimensionLabelBox(width, fs, { dx: 1.5, dy: -2.25 });
+    expect(shifted.minX).toBeCloseTo(base.minX + 1.5, 6);
+    expect(shifted.maxX).toBeCloseTo(base.maxX + 1.5, 6);
+    expect(shifted.minY).toBeCloseTo(base.minY - 2.25, 6);
+    expect(shifted.maxY).toBeCloseTo(base.maxY - 2.25, 6);
+    expect(shiftedDimensionTextAt(width, { dx: 1.5, dy: -2.25 })).toEqual({
+      x: width.textAt.x + 1.5,
+      y: width.textAt.y - 2.25,
+    });
+    expect(shiftedDimensionTextAt(width, undefined)).toEqual(width.textAt);
+
+    const padSize = callout(dims, "padSize");
+    const padBox = dimensionLabelBox(padSize, fs, { dx: 0.5, dy: 0.75 });
+    const padBase = dimensionLabelBox(padSize, fs);
+    expect(padBox.minX).toBeCloseTo(padBase.minX + 0.5, 6);
+    expect(padBox.maxY).toBeCloseTo(padBase.maxY + 0.75, 6);
+  });
+
+  it("竖排尺寸标签（总高）的盒子沿 y 居中、字身向左，与渲染一致", () => {
+    const height = linear(dims, "height");
+    const box = dimensionLabelBox(height, fs);
+    expect(box.minX).toBeCloseTo(height.textAt.x - fs * 1.05, 6);
+    expect(box.maxX).toBeCloseTo(height.textAt.x + fs * 0.25, 6);
+    expect((box.minY + box.maxY) / 2).toBeCloseTo(height.textAt.y, 6);
+  });
+
+  it("引线锚点：线性尺寸接尺寸线、标注接被测点", () => {
+    const width = linear(dims, "width");
+    expect(dimensionLeaderAnchor(width)).toEqual({ x: width.textAt.x, y: width.lineAt });
+    const height = linear(dims, "height");
+    expect(dimensionLeaderAnchor(height)).toEqual({ x: height.lineAt, y: height.textAt.y });
+    const padSize = callout(dims, "padSize");
+    expect(dimensionLeaderAnchor(padSize)).toEqual(padSize.anchor);
+  });
+
+  it("点到标签盒最近点 + 拖动偏移落在 0.05 mm 网格", () => {
+    const box = { minX: 0, maxX: 10, minY: 0, maxY: 10 };
+    expect(nearestPointOnBounds(box, { x: -5, y: 5 })).toEqual({ x: 0, y: 5 });
+    expect(nearestPointOnBounds(box, { x: 20, y: -4 })).toEqual({ x: 10, y: 0 });
+    expect(nearestPointOnBounds(box, { x: 3, y: 4 })).toEqual({ x: 3, y: 4 });
+
+    expect(snapDimensionLabelOffset({ dx: 0.02, dy: -0.02 })).toEqual({ dx: 0, dy: 0 });
+    expect(snapDimensionLabelOffset({ dx: 0.13, dy: -0.24 })).toEqual({ dx: 0.15, dy: -0.25 });
+    expect(snapDimensionLabelOffset({ dx: 1.5, dy: 2 })).toEqual({ dx: 1.5, dy: 2 });
   });
 });
 

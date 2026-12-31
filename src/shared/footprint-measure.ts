@@ -15,6 +15,11 @@ export type CaliperMeasurement = {
   readonly a: Point;
   /** 终点（世界坐标 mm，y 向上） */
   readonly b: Point;
+  /**
+   * 读数标签相对默认位置（测量线中点法向偏移处）的拖动位移，单位 mm。
+   * 用户 2026-12-31：像 CAD 一样把标签拖到不挡焊盘的地方；缺省 = 默认位置。
+   */
+  readonly labelOffset?: Point;
 };
 
 /** 没吸到任何特征时，自由端点落在这层网格上（mm）—— 避免 0.001 级的小数噪声 */

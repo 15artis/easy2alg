@@ -2958,6 +2958,7 @@ select:focus,
 /* 右侧「尺寸显示」面板：操作按键 + 逐项勾选 */
 .dim-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
 }
@@ -3022,4 +3023,12 @@ select:focus,
   font-style: normal;
   font-weight: 600;
   white-space: nowrap;
+}
+
+/* 标签拖动提示（用户 2026-12-31） */
+.dim-hint {
+  margin: 8px 0 0;
+  color: #7a8794;
+  font-size: 10.5px;
+  line-height: 1.5;
 }
