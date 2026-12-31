@@ -2905,3 +2905,121 @@ select:focus,
 .symbol-props.dragging {
   box-shadow: 0 10px 26px rgb(23 32 51 / 18%);
 }
+
+/* ---------- PCB 尺寸显示与卡尺测量（用户 2026-12-31） ---------- */
+/* 画布左上角的 PCB 工具条：复用 .symbol-toolbar，只把带文字的按钮拉宽 */
+.pcb-toolbar {
+  align-items: center;
+}
+
+.symbol-tool.pcb-tool-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding: 0 9px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pcb-toolbar .toolbar-divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 2px;
+  background: #dfe5ed;
+}
+
+/* 卡尺激活时画布光标改为十字，提示当前是测量态 */
+.panzoom.caliper-mode .panzoom-svg {
+  cursor: crosshair;
+}
+
+.caliper-hint {
+  position: absolute;
+  top: 56px;
+  left: 12px;
+  z-index: 4;
+  max-width: calc(100% - 24px);
+  padding: 5px 10px;
+  color: #8a2450;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: rgb(255 255 255 / 94%);
+  border: 1px solid #f0c6d8;
+  border-radius: 7px;
+  box-shadow: 0 3px 10px rgb(23 32 51 / 8%);
+  pointer-events: none;
+}
+
+/* 右侧「尺寸显示」面板：操作按键 + 逐项勾选 */
+.dim-actions {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.dim-action {
+  display: inline-flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 8px;
+  color: #1d49b7;
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+  background: #eef3ff;
+  border: 1px solid #cfdcfb;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.dim-action:hover {
+  background: #e2ecff;
+  border-color: #b4c8f5;
+}
+
+.dim-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.dim-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 0;
+  cursor: pointer;
+}
+
+.dim-row input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: #2458d3;
+}
+
+.dim-name {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  color: #36434e;
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.dim-name em {
+  color: #1f5fbf;
+  font-family: ui-monospace, "SFMono-Regular", Consolas, monospace;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 600;
+  white-space: nowrap;
+}

@@ -6,6 +6,8 @@ import {
   CircleHelp,
   Clock3,
   Download,
+  Eye,
+  EyeOff,
   FileCode2,
   Focus,
   Folder,
@@ -22,6 +24,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Ruler,
   Search,
   Settings,
   ShieldCheck,
@@ -76,6 +79,17 @@ import { PanZoom, type PanZoomHandle } from "./PanZoom";
 import { SymbolGrid } from "./SymbolGrid";
 import { SymbolInspector } from "./SymbolInspector";
 import { SymbolPreview } from "./SymbolPreview";
+import {
+  DimensionPanel,
+  FootprintAnnotations,
+  PcbDimensionToolbar,
+} from "./FootprintAnnotations";
+import {
+  footprintDimensionViewBounds,
+  footprintDimensions,
+  type FootprintDimensionId,
+} from "../../shared/footprint-dimensions";
+import type { CaliperMeasurement } from "../../shared/footprint-measure";
 import { applySelection, selectRunnableItems, shouldOfferRegeneration } from "./selection";
 import {
   accumulateFontSize,
@@ -301,6 +315,10 @@ const basenameOf = (filePath: string): string => filePath.split(/[\\/]/).pop() ?
  * 太小 → 一次拖动攒一堆撤销点；太大 → 两次独立操作被并成一步。
  */
 const EDIT_STEP_IDLE_MS = 400;
+
+/** PCB 尺寸标注：该器件没隐藏过任何尺寸 / 还没量过任何距离时的稳定空引用 */
+const NO_HIDDEN_DIMENSIONS: ReadonlySet<FootprintDimensionId> = new Set();
+const NO_MEASUREMENTS: readonly CaliperMeasurement[] = [];
 
 const libraryNameOf = (sourcePath: string): string => {
   const base = sourcePath.split(/[\\/]/).pop() ?? sourcePath;
@@ -1064,6 +1082,19 @@ const ConverterPage = ({
   const [visibleLayers, setVisibleLayers] = useState<ReadonlySet<FootprintLayerId>>(
     () => defaultVisibleLayers([]),
   );
+  /**
+   * PCB 自动尺寸标注：按器件记「被隐藏的尺寸 id」。默认空 = 自动显示全部尺寸
+   * （用户 2026-12-31）；换器件各自记忆，互不影响。
+   */
+  const [hiddenDimensions, setHiddenDimensions] = useState<
+    Readonly<Record<string, ReadonlySet<FootprintDimensionId>>>
+  >({});
+  /** 卡尺手动测量：按器件保存测量线（世界坐标 mm） */
+  const [measurementsByDevice, setMeasurementsByDevice] = useState<
+    Readonly<Record<string, readonly CaliperMeasurement[]>>
+  >({});
+  /** 卡尺工具是否激活（画布进入测量态，左键拖动 = 拉测量线） */
+  const [caliperMode, setCaliperMode] = useState(false);
   // 每个器件的手工调整（符号元素位移）与输出改名。
   const [deviceEdits, setDeviceEdits] = useState<Readonly<Record<string, DeviceEdit>>>({});
   // 拖动侧栏时的实时宽度（松手才落盘，避免拖拽过程刷 IPC）
@@ -1322,6 +1353,68 @@ const ConverterPage = ({
         : next;
     });
   }, [layers]);
+
+  // PCB 自动尺寸标注（用户 2026-12-31）：几何只算一次，显示/隐藏、取景框都读它。
+  const selectedFootprint = selected?.footprint ?? null;
+  const footprintDims = useMemo(
+    () => (selectedFootprint === null ? [] : footprintDimensions(selectedFootprint)),
+    [selectedFootprint],
+  );
+  // 「适应窗口」的取景包含全部尺寸标注（含隐藏项），切换显示/隐藏时视图不会跳动
+  const footprintBounds = useMemo(
+    () => (selectedFootprint === null ? null : footprintDimensionViewBounds(selectedFootprint)),
+    [selectedFootprint],
+  );
+  const hiddenDims =
+    selected === null ? NO_HIDDEN_DIMENSIONS : (hiddenDimensions[selected.id] ?? NO_HIDDEN_DIMENSIONS);
+  const measurements =
+    selected === null ? NO_MEASUREMENTS : (measurementsByDevice[selected.id] ?? NO_MEASUREMENTS);
+
+  const updateHiddenDimensions = (
+    updater: (current: ReadonlySet<FootprintDimensionId>) => ReadonlySet<FootprintDimensionId>,
+  ): void => {
+    if (selected === null) {
+      return;
+    }
+    const deviceId = selected.id;
+    setHiddenDimensions((all) => {
+      const current = all[deviceId] ?? NO_HIDDEN_DIMENSIONS;
+      const next = updater(current);
+      return { ...all, [deviceId]: next };
+    });
+  };
+  /** 单个尺寸显示/隐藏（右侧「尺寸显示」勾选框） */
+  const toggleDimension = (id: FootprintDimensionId, visible: boolean): void => {
+    updateHiddenDimensions((current) => {
+      const next = new Set(current);
+      if (visible) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+  /** 全部显示尺寸：清空该器件的隐藏集（即恢复"自动显示全部尺寸"） */
+  const showAllDimensions = (): void => updateHiddenDimensions(() => new Set());
+  /** 全部隐藏尺寸：把当前封装的全部尺寸 id 记入隐藏集 */
+  const hideAllDimensions = (): void =>
+    updateHiddenDimensions(() => new Set<FootprintDimensionId>(footprintDims.map((dim) => dim.id)));
+  const setDeviceMeasurements = (next: readonly CaliperMeasurement[]): void => {
+    if (selected === null) {
+      return;
+    }
+    const deviceId = selected.id;
+    setMeasurementsByDevice((all) => ({ ...all, [deviceId]: next }));
+  };
+  const clearMeasurements = (): void => setDeviceMeasurements([]);
+
+  // 卡尺工具只在 PCB 页有意义：切到原理图 / 当前器件没封装时退出测量态
+  useEffect(() => {
+    if (previewTab !== "pcb" || selectedFootprint === null) {
+      setCaliperMode(false);
+    }
+  }, [previewTab, selectedFootprint]);
 
   /**
    * 撤销 / 重做（用户 2026-10-16 要求"编辑支持退回步骤"）。每台器件一条栈，
@@ -3294,6 +3387,23 @@ const ConverterPage = ({
               </button>
             </div>
           ) : null}
+          {/* PCB 预览的尺寸与测量工具条（用户 2026-12-31）：画布左上角，与符号编辑工具条同位。
+              「全部显示 / 全部隐藏」与右侧「尺寸显示」面板里的按键是同一对操作。 */}
+          {previewTab === "pcb" && selectedFootprint !== null ? (
+            <PcbDimensionToolbar
+              caliperActive={caliperMode}
+              measurementCount={measurements.length}
+              onToggleCaliper={() => setCaliperMode((current) => !current)}
+              onClearMeasurements={clearMeasurements}
+              onShowAll={showAllDimensions}
+              onHideAll={hideAllDimensions}
+            />
+          ) : null}
+          {previewTab === "pcb" && selectedFootprint !== null && caliperMode ? (
+            <div className="caliper-hint" data-testid="caliper-hint">
+              按住拖动测距，或单击定起点再单击定终点 · 拖两端圆点调整 · Delete 删除选中 · Esc 退出
+            </div>
+          ) : null}
           {/* 属性编辑已迁到右侧「属性编辑」tab（用户 2026-11-11）：
               固定位置、不挡画布、按选中类型显示字段；画布上不再叠浮动面板。 */}
           {previewTab === "sch" && editedSymbol !== null && previewSection !== null ? (
@@ -3351,22 +3461,37 @@ const ConverterPage = ({
                 </>
               )}
             </PanZoom>
-          ) : selected?.footprint !== null && selected?.footprint !== undefined ? (
+          ) : selectedFootprint !== null ? (
             <PanZoom
-              /* 只按焊盘取景：立创封装的 bounds 常带一圈远大于本体的 courtyard，
-               * 直接用它 fit 会让封装缩在画布中间（用户 2026-10-22） */
-              bounds={footprintViewBounds(selected.footprint)}
-              resetKey={`pcb:${selected.id}`}
+              /* 取景在焊盘包围盒基础上并入全部自动尺寸标注：立创封装的 bounds 常带一圈
+               * 远大于本体的 courtyard，直接用它 fit 会让封装缩在画布中间（用户 2026-10-22）；
+               * 只按焊盘取景又会让尺寸文字贴边被裁 —— 见 footprintDimensionViewBounds。 */
+              bounds={footprintBounds ?? footprintViewBounds(selectedFootprint)}
+              resetKey={`pcb:${selected?.id ?? ""}`}
               ariaLabel="PCB 封装预览"
+              className={caliperMode ? "caliper-mode" : undefined}
             >
-              {({ scale }) => (
-                <FootprintPreview
-                  footprint={selected.footprint!}
-                  scale={scale}
-                  visible={visibleLayers}
-                  maskExpansionMm={selectedPlan?.solderMaskExpansionMm ?? 0.05}
-                  layerColors={settings.ui.layerColors}
-                />
+              {({ scale, tx, ty, width, height }) => (
+                <>
+                  <FootprintPreview
+                    footprint={selectedFootprint}
+                    scale={scale}
+                    visible={visibleLayers}
+                    maskExpansionMm={selectedPlan?.solderMaskExpansionMm ?? 0.05}
+                    layerColors={settings.ui.layerColors}
+                  />
+                  <FootprintAnnotations
+                    footprint={selectedFootprint}
+                    dimensions={footprintDims}
+                    hiddenDimensions={hiddenDims}
+                    scale={scale}
+                    view={{ tx, ty, width, height, scale }}
+                    caliperActive={caliperMode}
+                    measurements={measurements}
+                    onChangeMeasurements={setDeviceMeasurements}
+                    onExitCaliper={() => setCaliperMode(false)}
+                  />
+                </>
               )}
             </PanZoom>
           ) : (
@@ -3546,6 +3671,17 @@ const ConverterPage = ({
                   </div>
                 ))}
               </div>
+            </InspectorSection>
+            {/* 尺寸显示（用户 2026-12-31）：自动标注的全部尺寸，可逐项勾选显示/隐藏，
+                并提供"全部显示 / 全部隐藏"按键。 */}
+            <InspectorSection id="dimensions" title="尺寸显示" collapsed={collapsedSections.includes("dimensions")} onToggle={toggleSection}>
+              <DimensionPanel
+                dimensions={footprintDims}
+                hidden={hiddenDims}
+                onToggle={toggleDimension}
+                onShowAll={showAllDimensions}
+                onHideAll={hideAllDimensions}
+              />
             </InspectorSection>
             <InspectorSection id="layers" title="图层显示" collapsed={collapsedSections.includes("layers")} onToggle={toggleSection}>
               {layers.length === 0 ? (

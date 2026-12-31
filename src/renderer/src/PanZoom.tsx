@@ -70,6 +70,7 @@ export const PanZoom = ({
   resetKey,
   children,
   ariaLabel,
+  className,
   onBackgroundClick,
   onMarquee,
   ref,
@@ -85,6 +86,8 @@ export const PanZoom = ({
     readonly height: number;
   }) => ReactNode;
   readonly ariaLabel: string;
+  /** 附加到画布容器上的类名（如卡尺激活时的光标态） */
+  readonly className?: string;
   /** 在空白处按下并原地松开（没有拖动）时触发，用于取消选中。 */
   readonly onBackgroundClick?: () => void;
   /**
@@ -224,7 +227,9 @@ export const PanZoom = ({
       return;
     }
     const target = event.target as Element | null;
-    if (target?.closest(DRAGGABLE_SELECTOR) != null) {
+    // 只有左键会被元素自己消化（选中/拖动/卡尺绘制）；中键始终是平移画布，
+    // 即便按在 data-draggable 的标注手柄上也能平移。
+    if (event.button === 0 && target?.closest(DRAGGABLE_SELECTOR) != null) {
       return;
     }
     panRef.current = {
@@ -318,7 +323,7 @@ export const PanZoom = ({
 
   const percent = Math.round(view.scale * 100);
   return (
-    <div className="panzoom" ref={containerRef}>
+    <div className={`panzoom${className === undefined ? "" : ` ${className}`}`} ref={containerRef}>
       <svg
         className="panzoom-svg"
         width={size.width}
